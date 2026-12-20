@@ -19,7 +19,7 @@ REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 BUNKER_PROFILES="${REAL_HOME}/.bunker-profiles"
 
-echo "=== 🛡️ УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА v35 (SOCKS5 + tun2socks) ==="
+echo "=== 🛡️ УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА v36 (SOCKS5 + tun2socks) ==="
 
 # 1. Установка необходимых пакетов
 sudo apt-get update -qq
@@ -52,12 +52,11 @@ SOCKS_PASS="${SOCKS_PASS}"
 EOF
 sudo chmod 600 /etc/bunker/socks.conf
 
-# 4. Создание структуры профилей и отвязка Claude от основного окружения
+# 4. Создание структуры профилей VS Code и Chrome (без переноса ~/.claude)
 mkdir -p \
   "${BUNKER_PROFILES}/vscode/User" \
   "${BUNKER_PROFILES}/chrome" \
   "${BUNKER_PROFILES}/chrome-theme" \
-  "${BUNKER_PROFILES}/claude" \
   "${BUNKER_PROFILES}/secrets/data" \
   "${BUNKER_PROFILES}/secrets/config"
 chmod 700 "${BUNKER_PROFILES}"
@@ -69,22 +68,12 @@ elif [ -d "${REAL_HOME}/.config/Code" ] && [ -z "$(ls -A "${BUNKER_PROFILES}/vsc
   cp -a "${REAL_HOME}/.config/Code/." "${BUNKER_PROFILES}/vscode/"
 fi
 
-# Очистка следов Claude в основном профиле VS Code (без запуска обычного VS Code)
+# Очистка следов расширения Claude в обычном профиле VS Code (~/.config/Code), не запуская его
 rm -rf \
   "${REAL_HOME}/.config/Code/User/globalStorage/anthropic."* \
   "${REAL_HOME}/.config/Code/User/globalStorage/state.vscdb"* \
   "${REAL_HOME}/.config/Code/Local Storage/"* \
   "${REAL_HOME}/.config/Code/Session Storage/"* 2>/dev/null || true
-
-# Перенос конфигов и сессии Claude (~/.claude и ~/.claude.json) в бункер
-if [ -d "${REAL_HOME}/.claude" ] && [ ! -L "${REAL_HOME}/.claude" ]; then
-  cp -a "${REAL_HOME}/.claude/." "${BUNKER_PROFILES}/claude/"
-  rm -rf "${REAL_HOME}/.claude"
-fi
-if [ -f "${REAL_HOME}/.claude.json" ] && [ ! -L "${REAL_HOME}/.claude.json" ]; then
-  cp -a "${REAL_HOME}/.claude.json" "${BUNKER_PROFILES}/claude/.claude.json"
-  rm -f "${REAL_HOME}/.claude.json"
-fi
 
 # Симлинк gem для сохранения совместимости с mise / RubyGems при переопределении XDG_DATA_HOME
 mkdir -p "${REAL_HOME}/.local/share/gem"
@@ -100,7 +89,6 @@ set -euo pipefail
 
 source /etc/bunker/socks.conf
 
-# Очистка предыдущего состояния
 ip netns del bunker 2>/dev/null || true
 ip link del veth-host 2>/dev/null || true
 pkill -f "tun2socks.*tun0" 2>/dev/null || true
@@ -113,7 +101,6 @@ nameserver 8.8.8.8
 options use-vc
 DNS
 
-# Создание netns и пары veth
 ip netns add bunker
 ip link add veth-host type veth peer name veth-bunker
 ip link set veth-bunker netns bunker
@@ -126,11 +113,9 @@ ip netns exec bunker ip link set lo up
 ip netns exec bunker ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec bunker ip link set veth-bunker up
 
-# Отключение IPv6 внутри бункера
 ip netns exec bunker sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null
 ip netns exec bunker sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null
 
-# Маршрутизация и NAT на хосте
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null
 
@@ -148,10 +133,8 @@ for PORT in 5433 6380 1026 1081; do
     iptables -t nat -A PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}"
 done
 
-# Прямой маршрут до SOCKS5 сервера через шлюз хоста
 ip netns exec bunker ip route add "${SOCKS_HOST}/32" via 10.200.1.1 dev veth-bunker
 
-# Подъём tun0 внутри бункера через tun2socks
 ip netns exec bunker ip tuntap add mode tun dev tun0
 ip netns exec bunker ip addr add 198.18.0.1/15 dev tun0
 ip netns exec bunker ip link set dev tun0 up
@@ -212,7 +195,6 @@ BUNKER_PROFILES="${TARGET_HOME}/.bunker-profiles"
 mkdir -p \
   "${BUNKER_PROFILES}/vscode" \
   "${BUNKER_PROFILES}/chrome" \
-  "${BUNKER_PROFILES}/claude" \
   "${BUNKER_PROFILES}/secrets/data" \
   "${BUNKER_PROFILES}/secrets/config"
 
@@ -224,7 +206,6 @@ exec sudo ip netns exec bunker sudo -u "$TARGET_USER" \
     BROWSER="/usr/local/bin/bunker-browser" \
     XDG_DATA_HOME="${BUNKER_PROFILES}/secrets/data" \
     XDG_CONFIG_HOME="${BUNKER_PROFILES}/secrets/config" \
-    CLAUDE_CONFIG_DIR="${BUNKER_PROFILES}/claude" \
     MISE_DATA_DIR="${TARGET_HOME}/.local/share/mise" \
     MISE_CONFIG_DIR="${TARGET_HOME}/.config/mise" \
     MISE_CACHE_DIR="${TARGET_HOME}/.cache/mise" \
@@ -280,10 +261,10 @@ else
 fi
 
 if [[ "$CURRENT_NS" == "bunker" ]]; then
-  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]] && [[ "${CLAUDE_CONFIG_DIR:-}" == *".bunker-profiles/claude"* ]]; then
-    echo "✅ Изоляция ключей, профилей и Claude (~/.bunker-profiles) активна"
+  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]]; then
+    echo "✅ Изоляция профилей и системного keyring (~/.bunker-profiles) активна"
   else
-    echo "⚠️ Окружение не полностью изолировано (проверьте in-bunker)"
+    echo "⚠️ Окружение не изолировано от системного keyring (проверьте in-bunker)"
   fi
 fi
 
@@ -384,7 +365,6 @@ PY
 
 chown -R "${REAL_USER}:${REAL_USER}" "${BUNKER_PROFILES}"
 
-# Удаляем старые дубликаты ярлыков
 sudo find /usr/share/applications/ "${REAL_HOME}/.local/share/applications/" "${REAL_HOME}/Desktop/" -maxdepth 1 -name "*bunker*.desktop" ! -name "code-bunker.desktop" ! -name "chrome-bunker.desktop" -delete 2>/dev/null || true
 
 sudo tee /usr/share/applications/code-bunker.desktop >/dev/null <<EOF
@@ -435,5 +415,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now bunker.service
 
 echo ""
-echo "✅ Установка install-bunker-v35.sh успешно завершена!"
+echo "✅ Установка install-bunker-v36.sh успешно завершена!"
 check-bunker
