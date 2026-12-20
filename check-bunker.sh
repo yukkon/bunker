@@ -87,15 +87,16 @@ ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
 
-# Важно: явный маршрут до моста 10.200.1.1 через veth-bunker, а остальной трафик в tun0
-ip netns exec \$NS ip route add 10.200.1.1/32 dev veth-bunker
+# Весь трафик в tun0
 ip netns exec \$NS ip route add default dev tun0
 
+# Запускаем tun2socks с привязкой к интерфейсу veth-bunker, чтобы избежать маршрутной петли
+ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --interface veth-bunker --proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
+
+# Настраиваем DNS и защищаем интерфейс от авто-перезаписи systemd-resolved
 mkdir -p /etc/netns/\$NS
 echo "nameserver 10.200.1.1" > /etc/netns/\$NS/resolv.conf
 
-# Запускаем tun2socks с двойными дефисами (--device и --proxy)
-ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
 sleep 1
 EOF
 sudo chmod 700 /usr/local/bin/bunker-up.sh
@@ -162,11 +163,8 @@ if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
     echo "⚠️  Связь не прошла. Диагностика:"
-    echo "--- Прямой тест прокси через GOST ---"
-    curl -s --max-time 5 -x socks5h://10.200.1.1:1080 https://api.ipify.org || echo "Ошибка подключения к вашему HTTP-прокси (проверьте логин/пароль/IP/порт)"
-    echo ""
-    echo "--- GOST LOG ---"
-    cat /var/log/bunker-gost.log 2>/dev/null | tail -n 5
-    echo "--- TUN2SOCKS LOG ---"
-    cat /var/log/bunker-tun.log 2>/dev/null | tail -n 5
+    echo "--- Проверка DNS внутри бункера ---"
+    sudo ip netns exec bunker nslookup api.ipify.org 10.200.1.1 2>&1 | tail -n 6
+    echo "--- Проверка IP напрямую без DNS ---"
+    sudo ip netns exec bunker curl -s --max-time 5 http://1.1.1.1 -I | head -n 1
 fi
