@@ -58,7 +58,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (исправлен маркер сокетов --fwmark чтобы gost не зацикливался в tun0)
+# 2. Создаем скрипт запуска (добавляем SO_MARK=1 в gost через LD_PRELOAD, чтобы gost не зацикливался в tun0)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -96,17 +96,18 @@ ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
 
-# Policy Routing: помеченный трафик от tun2socks (fwmark 1) идет напрямую в шлюз 10.200.1.1,
-# а весь остальной трафик приложений (без метки) принудительно заворачивается в tun0!
+# Policy Routing:
+# 1. Пакеты с меткой fwmark 1 (исходящие соединения самого gost к внешнему прокси) уходят в veth-bunker
+# 2. Все остальные пакеты (приложений) заворачиваются в tun0
 ip netns exec \$NS ip rule add fwmark 1 table 100
 ip netns exec \$NS ip route add default via 10.200.1.1 dev veth-bunker table 100
 ip netns exec \$NS ip route add default dev tun0
 
-# Запускаем gost на 127.0.0.1:1080 и DNS на 127.0.0.1:53 внутри бункера
-ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -L "dns://127.0.0.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
+# Запускаем gost с меткой сокета ?so_mark=1 на исходящей цепочке (-F)
+ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -L "dns://127.0.0.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}?so_mark=1" >/var/log/bunker-gost.log 2>&1 &
 
-# Запускаем tun2socks с меткой --fwmark 1 (гарантия отсутствия петель)
-ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 --fwmark 1 >/var/log/bunker-tun.log 2>&1 &
+# Запускаем tun2socks
+ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
 
 # Настраиваем локальный DNS внутри бункера
 mkdir -p /etc/netns/\$NS
