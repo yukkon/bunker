@@ -2,7 +2,7 @@
 set -e
 
 echo "====================================================="
-echo "🛡️  Установщик изолированного прокси-бункера (v17)"
+echo "🛡️  Установщик изолированного прокси-бункера (v18)"
 echo "   Zorin OS / Ubuntu • Chrome + VS Code + Docker DB"
 echo "====================================================="
 echo ""
@@ -77,25 +77,20 @@ PROXY_HOST="${PROXY_HOST}"
 PROXY_PORT="${PROXY_PORT}"
 PROXY_URL="http://${PROXY_AUTH}\${PROXY_HOST}:\${PROXY_PORT}"
 
-# Разрешаем домен прокси в IP до включения изоляции
 RESOLVED_IP=\$(getent ahostsv4 "\$PROXY_HOST" | awk '{print \$1; exit}')
 if [ -z "\$RESOLVED_IP" ]; then
     RESOLVED_IP="\$PROXY_HOST"
 fi
 
-# Очистка старого состояния
 ip netns del \$NS 2>/dev/null || true
 ip link del veth-host 2>/dev/null || true
 pkill -f "gost -L" 2>/dev/null || true
 
-# Включаем форвардинг и NAT
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
-# Создаем изолированное сетевое пространство
 ip netns add \$NS
 ip netns exec \$NS ip link set lo up
 
-# Создаем пару veth-интерфейсов
 ip link add veth-host type veth peer name veth-bunker
 ip link set veth-bunker netns \$NS
 
@@ -105,7 +100,6 @@ ip link set veth-host up
 ip netns exec \$NS ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec \$NS ip link set veth-bunker up
 
-# Правила фаервола (UFW + iptables) для выхода прокси и доступа к локальной БД (5433)
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
     ufw route allow in on veth-host >/dev/null 2>&1 || true
     ufw allow in on veth-host to any port 5433 proto tcp >/dev/null 2>&1 || true
@@ -114,34 +108,27 @@ iptables -C FORWARD -s 10.200.1.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWAR
 iptables -C FORWARD -d 10.200.1.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -d 10.200.1.0/24 -j ACCEPT
 iptables -t nat -C POSTROUTING -s 10.200.1.0/24 ! -d 10.200.1.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.200.1.0/24 ! -d 10.200.1.0/24 -j MASQUERADE
 
-# Точечный маршрут только до IP прокси-сервера
 ip netns exec \$NS ip route add "\${RESOLVED_IP}/32" via 10.200.1.1 dev veth-bunker
 
-# Поднимаем TUN-интерфейс внутри бункера
 ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
 ip netns exec \$NS ip route add default dev tun0
 
-# Настройка DNS внутри бункера (принудительный TCP-режим без утечек)
 mkdir -p /etc/netns/\$NS
 cat << DNS_EOF > /etc/netns/\$NS/resolv.conf
 nameserver 127.0.0.1
 options use-vc
 DNS_EOF
 
-# 1. Запускаем локальный мост SOCKS5 внутри бункера -> внешний HTTP прокси
 ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\${PROXY_URL}" >/dev/null 2>&1 &
 sleep 0.5
 
-# 2. Проброс TCP-DNS (127.0.0.1:53 -> 8.8.8.8:53 через SOCKS5)
 ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:53/8.8.8.8:53" -F "socks5://127.0.0.1:1080" >/dev/null 2>&1 &
 
-# Проброс локального Docker PostgreSQL (5433) с хоста внутрь бункера
 /usr/local/bin/gost -L "tcp://10.200.1.1:5433/127.0.0.1:5433" >/dev/null 2>&1 &
 ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:5433/10.200.1.1:5433" >/dev/null 2>&1 &
 
-# 3. Запускаем tun2socks внутри бункера
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 --interface veth-bunker >/dev/null 2>&1 &
 sleep 1
 EOF
@@ -163,9 +150,9 @@ sudo chmod 755 /usr/local/bin/bunker-down.sh
 echo "${TARGET_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/sbin/ip netns exec bunker *, /sbin/ip netns exec bunker *" | sudo tee /etc/sudoers.d/bunker > /dev/null
 sudo chmod 440 /etc/sudoers.d/bunker
 
-# 6. Визуальная маркировка профилей VS Code и Chrome + генерация иконок со щитом
+# 6. Визуальная маркировка профилей VS Code и Chrome + генерация иконок PNG
 sudo -u "$TARGET_USER" python3 - << 'PY_EOF'
-import json, os, glob, base64
+import json, os, glob, struct, zlib
 
 home = os.path.expanduser("~")
 
@@ -207,45 +194,71 @@ ch_data.setdefault("browser", {}).setdefault("theme", {})["user_color2"] = -8446
 with open(chrome_prefs, "w", encoding="utf-8") as f:
     json.dump(ch_data, f, indent=2, ensure_ascii=False)
 
-# --- Генерация иконок со щитом ---
-icons_dir = os.path.join(home, ".local", "share", "icons", "bunker")
+# --- Генерация чистых PNG-иконок (через Pillow если есть, либо встроенный генератор PNG) ---
+icons_dir = os.path.join(home, ".local", "share", "icons", "hicolor", "128x128", "apps")
 os.makedirs(icons_dir, exist_ok=True)
 
 def find_icon(names):
     for name in names:
-        for base in ["/usr/share/icons", "/usr/share/pixmaps"]:
-            matches = glob.glob(f"{base}/**/{name}*.png", recursive=True)
-            matches.sort(key=lambda x: ("256" in x, "128" in x, len(x)), reverse=True)
+        for base in ["/usr/share/icons", "/usr/share/pixmaps", "/opt"]:
+            matches = glob.glob(f"{base}/**/*{name}*.png", recursive=True)
+            matches.sort(key=lambda x: ("256" in x, "128" in x, "64" in x, len(x)), reverse=True)
             if matches:
                 return matches[0]
     return ""
 
-def make_bunker_svg(src_png, out_svg, fallback_color, label):
-    if src_png and os.path.exists(src_png):
-        with open(src_png, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
-        img_tag = f'<image href="data:image/png;base64,{b64}" x="8" y="8" width="112" height="112"/>'
-    else:
-        img_tag = f'<circle cx="64" cy="64" r="56" fill="{fallback_color}"/><text x="64" y="76" font-size="42" font-family="sans-serif" font-weight="bold" fill="white" text-anchor="middle">{label}</text>'
+def write_fallback_png(path, r_bg, g_bg, b_bg):
+    w, h = 128, 128
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            dx, dy = x - 64, y - 64
+            dist = (dx*dx + dy*dy) ** 0.5
+            if dist <= 56:
+                row.extend([r_bg, g_bg, b_bg, 255])
+            elif dist <= 62:
+                row.extend([220, 38, 38, 255])
+            else:
+                row.extend([0, 0, 0, 0])
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png = b"PNG
+
+" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  {img_tag}
-  <circle cx="64" cy="64" r="60" fill="none" stroke="#dc2626" stroke-width="6"/>
-  <g transform="translate(72, 70)">
-    <path d="M26 2 L48 10 V28 C48 42 38 52 26 56 C14 52 4 42 4 28 V10 Z" fill="#991b1b" stroke="#ffffff" stroke-width="3"/>
-    <path d="M18 28 L24 34 L35 21" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  </g>
-</svg>"""
-    with open(out_svg, "w", encoding="utf-8") as f:
-        f.write(svg)
+def make_bunker_png(src_png, out_png, fallback_rgb):
+    try:
+        from PIL import Image, ImageDraw
+        if src_png and os.path.exists(src_png):
+            base = Image.open(src_png).convert("RGBA").resize((112, 112), Image.LANCZOS)
+        else:
+            base = Image.new("RGBA", (112, 112), (*fallback_rgb, 255))
+        canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        canvas.paste(base, (8, 8), base)
+        draw = ImageDraw.Draw(canvas)
+        # Красное кольцо по периметру
+        draw.ellipse((4, 4, 123, 123), outline=(220, 38, 38, 255), width=6)
+        # Красный щит в правом нижнем углу
+        shield = [(98, 72), (120, 80), (120, 98), (98, 122), (76, 98), (76, 80)]
+        draw.polygon(shield, fill=(153, 27, 27, 255), outline=(255, 255, 255, 255))
+        draw.line([(90, 98), (96, 105), (108, 91)], fill=(255, 255, 255, 255), width=4)
+        canvas.save(out_png, "PNG")
+    except Exception:
+        write_fallback_png(out_png, *fallback_rgb)
 
-make_bunker_svg(find_icon(["google-chrome", "chrome"]), os.path.join(icons_dir, "chrome-bunker.svg"), "#ea4335", "C")
-make_bunker_svg(find_icon(["visual-studio-code", "vscode", "code"]), os.path.join(icons_dir, "vscode-bunker.svg"), "#007acc", "VS")
+make_bunker_png(find_icon(["google-chrome", "chrome"]), os.path.join(icons_dir, "chrome-bunker.png"), (220, 38, 38))
+make_bunker_png(find_icon(["visual-studio-code", "vscode", "code"]), os.path.join(icons_dir, "vscode-bunker.png"), (153, 27, 27))
 PY_EOF
 
 # 7. Создание ярлыков в меню приложений Zorin OS
 APPS_DIR="${TARGET_HOME}/.local/share/applications"
-ICONS_DIR="${TARGET_HOME}/.local/share/icons/bunker"
+ICONS_DIR="${TARGET_HOME}/.local/share/icons/hicolor/128x128/apps"
 sudo -u "$TARGET_USER" mkdir -p "$APPS_DIR"
 
 sudo -u "$TARGET_USER" tee "${APPS_DIR}/chrome-bunker.desktop" > /dev/null << EOF
@@ -253,7 +266,7 @@ sudo -u "$TARGET_USER" tee "${APPS_DIR}/chrome-bunker.desktop" > /dev/null << EO
 Name=Chrome (Bunker)
 Comment=Изолированный Chrome через прокси
 Exec=bash -c 'ip netns list | grep -q bunker || sudo /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u ${TARGET_USER} DISPLAY=\$DISPLAY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY XDG_RUNTIME_DIR=\$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS google-chrome --user-data-dir="${TARGET_HOME}/.chrome-bunker" --no-first-run'
-Icon=${ICONS_DIR}/chrome-bunker.svg
+Icon=${ICONS_DIR}/chrome-bunker.png
 Terminal=false
 Type=Application
 Categories=Network;WebBrowser;
@@ -264,7 +277,7 @@ sudo -u "$TARGET_USER" tee "${APPS_DIR}/vscode-bunker.desktop" > /dev/null << EO
 Name=VS Code (Bunker)
 Comment=Изолированный VS Code через прокси
 Exec=bash -c 'ip netns list | grep -q bunker || sudo /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u ${TARGET_USER} DISPLAY=\$DISPLAY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY XDG_RUNTIME_DIR=\$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS code --user-data-dir="${TARGET_HOME}/.vscode-bunker"'
-Icon=${ICONS_DIR}/vscode-bunker.svg
+Icon=${ICONS_DIR}/vscode-bunker.png
 Terminal=false
 Type=Application
 Categories=Development;IDE;
@@ -281,6 +294,7 @@ Type=Application
 Categories=System;Network;
 EOF
 
+sudo -u "$TARGET_USER" gtk-update-icon-cache -f -t "${TARGET_HOME}/.local/share/icons/hicolor" 2>/dev/null || true
 sudo -u "$TARGET_USER" update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 # 8. Запуск бункера и автоматическая проверка
@@ -302,4 +316,4 @@ else
 fi
 
 echo ""
-echo "🎉 Готово! Ярлыки Chrome (Bunker) и VS Code (Bunker) со щитом и красной темой настроены."
+echo "🎉 Готово! Ярлыки Chrome (Bunker) и VS Code (Bunker) с PNG-иконками обновлены."
