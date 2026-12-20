@@ -58,7 +58,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (исправлено зацикливание маршрута на 10.200.1.1 и двойные дефисы)
+# 2. Создаем скрипт запуска (разблокируем фаервол UFW для виртуальной подсети 10.200.1.0/24)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -68,9 +68,15 @@ ip netns del \$NS 2>/dev/null
 ip link del veth-host 2>/dev/null
 pkill -f "gost -L socks5://10.200.1.1:1080" 2>/dev/null
 
-# Запускаем SOCKS5 мост + DNS-сервер на хосте
-/usr/local/bin/gost -L "socks5://10.200.1.1:1080" -L "dns://10.200.1.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
+# Разрешаем трафик внутри виртуального моста в UFW и iptables (частая причина блокировки в Zorin OS)
+if command -v ufw >/dev/null 2>&1; then
+    ufw allow in on veth-host >/dev/null 2>&1
+    ufw allow out on veth-host >/dev/null 2>&1
+fi
+iptables -C INPUT -i veth-host -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i veth-host -j ACCEPT
+iptables -C OUTPUT -o veth-host -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o veth-host -j ACCEPT
 
+# Создаем изолированное сетевое пространство и виртуальный кабель ДО запуска gost
 ip netns add \$NS
 ip netns exec \$NS ip link set lo up
 
@@ -83,17 +89,19 @@ ip link set veth-host up
 ip netns exec \$NS ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec \$NS ip link set veth-bunker up
 
+# Запускаем SOCKS5 мост + DNS-сервер (слушаем на 0.0.0.0 или после поднятия 10.200.1.1)
+/usr/local/bin/gost -L "socks5://10.200.1.1:1080" -L "dns://10.200.1.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
+
+# Поднимаем TUN-интерфейс внутри бункера
 ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
-
-# Весь трафик в tun0
 ip netns exec \$NS ip route add default dev tun0
 
-# Запускаем tun2socks с привязкой к интерфейсу veth-bunker, чтобы избежать маршрутной петли
+# Запускаем tun2socks
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --interface veth-bunker --proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
 
-# Настраиваем DNS и защищаем интерфейс от авто-перезаписи systemd-resolved
+# Настраиваем DNS внутри бункера
 mkdir -p /etc/netns/\$NS
 echo "nameserver 10.200.1.1" > /etc/netns/\$NS/resolv.conf
 
@@ -163,8 +171,8 @@ if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
     echo "⚠️  Связь не прошла. Диагностика:"
-    echo "--- Проверка DNS внутри бункера ---"
-    sudo ip netns exec bunker nslookup api.ipify.org 10.200.1.1 2>&1 | tail -n 6
-    echo "--- Проверка IP напрямую без DNS ---"
-    sudo ip netns exec bunker curl -s --max-time 5 http://1.1.1.1 -I | head -n 1
+    echo "--- Пинг моста 10.200.1.1 изнутри бункера ---"
+    sudo ip netns exec bunker ping -c 1 -W 2 10.200.1.1
+    echo "--- Статус UFW ---"
+    sudo ufw status | head -n 5
 fi
