@@ -58,7 +58,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (gost и tun2socks внутри бункера + явный маршрут к прокси-серверу)
+# 2. Создаем скрипт запуска (разрешаем FORWARD в UFW + маршрут к прокси)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -68,11 +68,15 @@ ip netns del \$NS 2>/dev/null
 ip link del veth-host 2>/dev/null
 pkill -f "gost -L socks5://127.0.0.1:1080" 2>/dev/null
 
-# Включаем NAT и форвардинг на хосте для выхода к прокси
+# Включаем форвардинг и NAT на хосте + разрешаем транзит в UFW
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+if command -v ufw >/dev/null 2>&1; then
+    ufw route allow in on veth-host >/dev/null 2>&1
+    ufw route allow out on veth-host >/dev/null 2>&1
+fi
 iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -j MASQUERADE
-iptables -C FORWARD -i veth-host -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i veth-host -j ACCEPT
-iptables -C FORWARD -o veth-host -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o veth-host -j ACCEPT
+iptables -I FORWARD 1 -i veth-host -j ACCEPT 2>/dev/null
+iptables -I FORWARD 1 -o veth-host -j ACCEPT 2>/dev/null
 
 # Создаем сетевое пространство и виртуальный кабель
 ip netns add \$NS
@@ -87,13 +91,13 @@ ip link set veth-host up
 ip netns exec \$NS ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec \$NS ip link set veth-bunker up
 
-# Разрешаем домен прокси в IP (если введен домен) и прописываем маршрут до него через шлюз 10.200.1.1
+# Разрешаем домен прокси в IP и прописываем маршрут до него через шлюз 10.200.1.1
 RESOLVED_PROXY_IP=\$(getent ahostsv4 "${PROXY_IP}" | awk '{print \$1; exit}')
 if [ -n "\$RESOLVED_PROXY_IP" ]; then
     ip netns exec \$NS ip route add "\$RESOLVED_PROXY_IP"/32 via 10.200.1.1 dev veth-bunker
 fi
 
-# Поднимаем TUN-интерфейс внутри бункера и заворачиваем весь остальной трафик в него
+# Поднимаем TUN-интерфейс внутри бункера
 ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
@@ -102,7 +106,7 @@ ip netns exec \$NS ip route add default dev tun0
 # Запускаем gost ВНУТРИ бункера на 127.0.0.1
 ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -L "dns://127.0.0.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
-# Запускаем tun2socks ВНУТРИ бункера на 127.0.0.1:1080
+# Запускаем tun2socks ВНУТРИ бункера
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
 
 # Настраиваем локальный DNS внутри бункера
@@ -174,7 +178,6 @@ TEST_IP=$(sudo ip netns exec bunker curl -s --max-time 8 https://api.ipify.org)
 if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
-    echo "⚠️  Связь не прошла. Логи:"
-    cat /var/log/bunker-gost.log 2>/dev/null | tail -n 5
-    cat /var/log/bunker-tun.log 2>/dev/null | tail -n 5
+    echo "⚠️  Связь не прошла. Тест выхода из бункера до прокси:"
+    sudo ip netns exec bunker curl -v --max-time 5 -x "${PROXY_URL}" https://api.ipify.org 2>&1 | grep -E "Trying|Connected|407|200|Failed|timed out" | tail -n 6
 fi
