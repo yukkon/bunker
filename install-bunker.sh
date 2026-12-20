@@ -1,26 +1,25 @@
 #!/bin/bash
 
-echo "=========================================="
-echo "   Установка изолированного Proxy-бункера"
-echo "=========================================="
+echo "=================================================="
+echo "   Установка изолированного Proxy-бункера (v13)"
+echo "=================================================="
 echo ""
 
-read -p "Введите IP-адрес или домен прокси: " PROXY_IP
-while [ -z "$PROXY_IP" ]; do
-    read -p "Адрес не может быть пустым. Введите IP или домен: " PROXY_IP
+while true; do
+    read -p "Введите прокси в формате HOST:PORT:USER:PASS (или HOST:PORT): " PROXY_STR
+    if [ -z "$PROXY_STR" ]; then
+        echo "Строка не может быть пустой."
+        continue
+    fi
+
+    IFS=':' read -r PROXY_IP PROXY_PORT PROXY_USER PROXY_PASS <<< "$PROXY_STR"
+
+    if [ -n "$PROXY_IP" ] && [ -n "$PROXY_PORT" ]; then
+        break
+    else
+        echo "Неверный формат! Укажите минимум HOST:PORT (например, 188.126.25.157:13323:user:pass)."
+    fi
 done
-
-read -p "Введите порт прокси (например, 8080): " PROXY_PORT
-while [ -z "$PROXY_PORT" ]; do
-    read -p "Порт не может быть пустым. Введите порт: " PROXY_PORT
-done
-
-read -p "Введите логин прокси (оставьте пустым, если без авторизации): " PROXY_USER
-
-if [ -n "$PROXY_USER" ]; then
-    read -s -p "Введите пароль прокси (символы скрыты): " PROXY_PASS
-    echo ""
-fi
 
 echo ""
 REAL_USER=${SUDO_USER:-$USER}
@@ -52,7 +51,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (раздельные процессы gost для SOCKS5 и DNS-over-TLS/TCP)
+# 2. Создаем скрипт запуска
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -111,8 +110,8 @@ fi
 # 1. Запускаем SOCKS5-мост
 ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\${DIRECT_PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
-# 2. Запускаем DNS-мост (пробрасывает TCP-порт 53 на 8.8.8.8:53 через SOCKS5 и слушает UDP/TCP 53)
-ip netns exec \$NS /usr/local/bin/gost -L "dns://127.0.0.1:53/8.8.8.8:53?mode=tcp" -F "socks5://127.0.0.1:1080" >/var/log/bunker-dns.log 2>&1 &
+# 2. Запускаем DNS-мост через DoH (DNS-over-HTTPS по прямому IP 1.1.1.1 через SOCKS5)
+ip netns exec \$NS /usr/local/bin/gost -L "dns://127.0.0.1:53?mode=https&dns=https://1.1.1.1/dns-query" -F "socks5://127.0.0.1:1080" >/var/log/bunker-dns.log 2>&1 &
 
 # 3. Запускаем tun2socks
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
