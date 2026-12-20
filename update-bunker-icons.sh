@@ -86,9 +86,8 @@ def write_fallback_png(path, r_bg, g_bg, b_bg):
     def chunk(tag, data):
         return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
     ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    png = b"PNG
-
-" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    sig = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    png = sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
 
@@ -127,8 +126,7 @@ for desktop_name, icon_path in [("chrome-bunker.desktop", chrome_png), ("vscode-
         with open(d_path, "w", encoding="utf-8") as f:
             for line in lines:
                 if line.startswith("Icon="):
-                    f.write(f"Icon={icon_path}
-")
+                    f.write(f"Icon={icon_path}\n")
                 else:
                     f.write(line)
         print(f"✔️  Ярлык {desktop_name} обновлен.")
