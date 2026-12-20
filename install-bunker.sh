@@ -2,7 +2,7 @@
 set -e
 
 echo "====================================================="
-echo "🛡️  Установщик изолированного прокси-бункера (v18)"
+echo "🛡️  Установщик изолированного прокси-бункера (v19)"
 echo "   Zorin OS / Ubuntu • Chrome + VS Code + Docker DB"
 echo "====================================================="
 echo ""
@@ -194,7 +194,7 @@ ch_data.setdefault("browser", {}).setdefault("theme", {})["user_color2"] = -8446
 with open(chrome_prefs, "w", encoding="utf-8") as f:
     json.dump(ch_data, f, indent=2, ensure_ascii=False)
 
-# --- Генерация чистых PNG-иконок (через Pillow если есть, либо встроенный генератор PNG) ---
+# --- Генерация чистых PNG-иконок со щитом ---
 icons_dir = os.path.join(home, ".local", "share", "icons", "hicolor", "128x128", "apps")
 os.makedirs(icons_dir, exist_ok=True)
 
@@ -226,9 +226,8 @@ def write_fallback_png(path, r_bg, g_bg, b_bg):
     def chunk(tag, data):
         return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
     ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    png = b"PNG
-
-" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    sig = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    png = sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
 
@@ -242,9 +241,7 @@ def make_bunker_png(src_png, out_png, fallback_rgb):
         canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
         canvas.paste(base, (8, 8), base)
         draw = ImageDraw.Draw(canvas)
-        # Красное кольцо по периметру
         draw.ellipse((4, 4, 123, 123), outline=(220, 38, 38, 255), width=6)
-        # Красный щит в правом нижнем углу
         shield = [(98, 72), (120, 80), (120, 98), (98, 122), (76, 98), (76, 80)]
         draw.polygon(shield, fill=(153, 27, 27, 255), outline=(255, 255, 255, 255))
         draw.line([(90, 98), (96, 105), (108, 91)], fill=(255, 255, 255, 255), width=4)
