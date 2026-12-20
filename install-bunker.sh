@@ -2,75 +2,86 @@
 set -e
 
 REAL_USER="${SUDO_USER:-$USER}"
+if [ "$REAL_USER" = "root" ] || [ -z "$REAL_USER" ]; then
+    echo "❌ Пожалуйста, запустите этот скрипт от имени вашего обычного пользователя (без sudo в начале команды)."
+    exit 1
+fi
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 
 echo "====================================================="
-echo "🛡️  Установка изолированного бункера (v23 - Final)"
-echo "   Для пользователя: $REAL_USER ($REAL_HOME)"
+echo "🛡️  Установка изолированного бункера (v25) для $REAL_USER"
 echo "====================================================="
+echo "Введите данные вашего HTTP/HTTPS или SOCKS5 прокси одной строкой:"
+echo "Формат: HOST:PORT:USER:PASS  (или HOST:PORT, если без пароля)"
+read -r -p "Прокси: " PROXY_RAW
 
-# 1. Ввод прокси одной строкой HOST:PORT:USER:PASS
-read -rp "Введите прокси (HOST:PORT:USER:PASS или HOST:PORT): " PROXY_INPUT
-PROXY_INPUT=$(echo "$PROXY_INPUT" | tr -d '[:space:]')
-
-if [ -z "$PROXY_INPUT" ]; then
-    echo "❌ Ошибка: строка прокси не может быть пустой."
+PROXY_RAW=$(echo "$PROXY_RAW" | tr -d '[:space:]')
+if [ -z "$PROXY_RAW" ]; then
+    echo "❌ Вы не ввели прокси. Установка прервана."
     exit 1
 fi
 
-IFS=':' read -r P_HOST P_PORT P_USER P_PASS <<< "$PROXY_INPUT"
+IFS=':' read -r PROXY_HOST PROXY_PORT PROXY_USER PROXY_PASS <<< "$PROXY_RAW"
 
-if [ -z "$P_HOST" ] || [ -z "$P_PORT" ]; then
-    echo "❌ Ошибка: неверный формат. Используйте HOST:PORT:USER:PASS или HOST:PORT."
+if [ -z "$PROXY_HOST" ] || [ -z "$PROXY_PORT" ]; then
+    echo "❌ Неверный формат прокси. Ожидается HOST:PORT или HOST:PORT:USER:PASS"
     exit 1
 fi
 
-if [ -n "$P_USER" ] && [ -n "$P_PASS" ]; then
-    PROXY_URL="http://${P_USER}:${P_PASS}@${P_HOST}:${P_PORT}"
+if [ -n "$PROXY_USER" ] && [ -n "$PROXY_PASS" ]; then
+    GOST_UPSTREAM="http://${PROXY_USER}:${PROXY_PASS}@${PROXY_HOST}:${PROXY_PORT}"
 else
-    PROXY_URL="http://${P_HOST}:${P_PORT}"
+    GOST_UPSTREAM="http://${PROXY_HOST}:${PROXY_PORT}"
 fi
 
-echo "⚙️  Проверяем и устанавливаем зависимости (tun2socks, gost, dnsproxy)..."
+echo ""
+echo "⚙️  Запрашиваем права sudo для настройки сети и утилит..."
+sudo -v
+
+echo "📦 Проверяем и устанавливаем необходимые утилиты (tun2socks, gost, dnsproxy)..."
 sudo apt-get update -qq
-sudo apt-get install -y -qq curl wget netcat-openbsd dnsutils iproute2 iptables ufw python3
+sudo apt-get install -y -qq curl wget unzip tar netcat-openbsd dnsutils iproute2 iptables ufw python3 >/dev/null
 
-# Установка tun2socks
-if [ ! -x /usr/local/bin/tun2socks ]; then
-    T2S_VER="v2.5.2"
-    wget -q "https://github.com/xjasonlyu/tun2socks/releases/download/${T2S_VER}/tun2socks-linux-amd64.zip" -O /tmp/tun2socks.zip
-    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/tun2socks.zip").extractall("/tmp/t2s")'
-    sudo mv /tmp/t2s/tun2socks-linux-amd64 /usr/local/bin/tun2socks
-    sudo chmod +x /usr/local/bin/tun2socks
-    rm -rf /tmp/tun2socks.zip /tmp/t2s
-fi
-
-# Установка gost
+# 1. Установка gost v2.11.5
 if [ ! -x /usr/local/bin/gost ]; then
-    GOST_VER="2.11.5"
-    wget -q "https://github.com/ginuerzh/gost/releases/download/v${GOST_VER}/gost-linux-amd64-${GOST_VER}.gz" -O /tmp/gost.gz
+    wget -q "https://github.com/ginuerzh/gost/releases/download/v2.11.5/gost-linux-amd64-2.11.5.gz" -O /tmp/gost.gz
     gunzip -f /tmp/gost.gz
     sudo mv /tmp/gost /usr/local/bin/gost
     sudo chmod +x /usr/local/bin/gost
 fi
 
-# Установка dnsproxy (UDP+TCP DNS для Node.js, Shopify CLI, cloudflared)
+# 2. Установка tun2socks v2.5.2
+if [ ! -x /usr/local/bin/tun2socks ]; then
+    wget -q "https://github.com/xjasonlyu/tun2socks/releases/download/v2.5.2/tun2socks-linux-amd64.zip" -O /tmp/tun2socks.zip
+    unzip -qo /tmp/tun2socks.zip -d /tmp/tun2socks_dir
+    sudo mv /tmp/tun2socks_dir/tun2socks-linux-amd64 /usr/local/bin/tun2socks
+    sudo chmod +x /usr/local/bin/tun2socks
+    rm -rf /tmp/tun2socks.zip /tmp/tun2socks_dir
+fi
+
+# 3. Установка dnsproxy v0.73.3 (для полноценного UDP+TCP DNS в Node.js/Shopify CLI/Ruby)
 if [ ! -x /usr/local/bin/dnsproxy ]; then
-    DNS_VER="v0.73.3"
-    wget -q "https://github.com/AdguardTeam/dnsproxy/releases/download/${DNS_VER}/dnsproxy-linux-amd64-${DNS_VER}.tar.gz" -O /tmp/dnsproxy.tar.gz
+    wget -q "https://github.com/AdguardTeam/dnsproxy/releases/download/v0.73.3/dnsproxy-linux-amd64-v0.73.3.tar.gz" -O /tmp/dnsproxy.tar.gz
     tar -xzf /tmp/dnsproxy.tar.gz -C /tmp
     sudo mv /tmp/linux-amd64/dnsproxy /usr/local/bin/dnsproxy
     sudo chmod +x /usr/local/bin/dnsproxy
     rm -rf /tmp/dnsproxy.tar.gz /tmp/linux-amd64
 fi
 
-echo "✔️  Все сетевые утилиты готовы."
+echo "✔️  Утилиты tun2socks, gost и dnsproxy готовы."
 
-# 2. Создаем скрипты управления бункером
-sudo tee /usr/local/bin/bunker-down.sh > /dev/null << 'EOF'
+# 4. Настройка изолированного DNS для namespace bunker
+sudo mkdir -p /etc/netns/bunker
+sudo tee /etc/netns/bunker/resolv.conf >/dev/null <<'EOF'
+nameserver 127.0.0.1
+options use-vc
+EOF
+
+# 5. Скрипт остановки бункера (/usr/local/bin/bunker-down.sh)
+sudo tee /usr/local/bin/bunker-down.sh >/dev/null <<'EOF'
 #!/bin/bash
 NS="bunker"
-pkill -f "tun2socks --device tun0" 2>/dev/null || true
+pkill -f "tun2socks -device tun0" 2>/dev/null || true
 pkill -f "gost -L" 2>/dev/null || true
 pkill -f "dnsproxy -l 127.0.0.1" 2>/dev/null || true
 ip netns del $NS 2>/dev/null || true
@@ -78,18 +89,22 @@ ip link del veth-host 2>/dev/null || true
 EOF
 sudo chmod +x /usr/local/bin/bunker-down.sh
 
-sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
+# 6. Скрипт запуска бункера (/usr/local/bin/bunker-up.sh)
+sudo tee /usr/local/bin/bunker-up.sh >/dev/null <<EOF
 #!/bin/bash
 set -e
+
 NS="bunker"
-PROXY_HOST="${P_HOST}"
-PROXY_URL="${PROXY_URL}"
+PROXY_HOST="${PROXY_HOST}"
+GOST_UPSTREAM="${GOST_UPSTREAM}"
 
 /usr/local/bin/bunker-down.sh
 
-# Разрешаем IP прокси заранее
-RESOLVED_PROXY_IP=\$(getent ahostsv4 "\$PROXY_HOST" | awk '{print \$1; exit}')
-[ -z "\$RESOLVED_PROXY_IP" ] && RESOLVED_PROXY_IP="\$PROXY_HOST"
+# Определяем IP прокси-сервера
+PROXY_IP=\$(getent ahostsv4 "\$PROXY_HOST" | awk '{print \$1; exit}')
+if [ -z "\$PROXY_IP" ]; then
+    PROXY_IP="\$PROXY_HOST"
+fi
 
 # 1. Создаем изолированное сетевое пространство и пару veth
 ip netns add \$NS
@@ -107,75 +122,96 @@ ip netns exec \$NS sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&
 ip netns exec \$NS ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec \$NS ip link set veth-bunker up
 
-# NAT и форвардинг на хосте
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-WAN_IF=\$(ip route show default | awk '/default/ {print \$5; exit}')
-iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -o "\$WAN_IF" -j MASQUERADE 2>/dev/null || \
-    iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -o "\$WAN_IF" -j MASQUERADE
-iptables -C FORWARD -i veth-host -o "\$WAN_IF" -j ACCEPT 2>/dev/null || \
-    iptables -I FORWARD 1 -i veth-host -o "\$WAN_IF" -j ACCEPT
-iptables -C FORWARD -i "\$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-    iptables -I FORWARD 1 -i "\$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT
-ufw route allow in on veth-host >/dev/null 2>&1 || true
+# 2. Настраиваем NAT и доступ к прокси через хост
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+DEFAULT_IF=\$(ip route show default | awk '/default/ {print \$5; exit}')
+iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -o "\$DEFAULT_IF" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -o "\$DEFAULT_IF" -j MASQUERADE
+iptables -C FORWARD -i veth-host -o "\$DEFAULT_IF" -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i veth-host -o "\$DEFAULT_IF" -j ACCEPT
+iptables -C FORWARD -i "\$DEFAULT_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "\$DEFAULT_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT
 
-# Настраиваем DNS бункера на локальный dnsproxy
-mkdir -p /etc/netns/\$NS
-cat << DNS > /etc/netns/\$NS/resolv.conf
-nameserver 127.0.0.1
-DNS
+# Маршрут до IP прокси внутри бункера
+ip netns exec \$NS ip route add "\$PROXY_IP/32" via 10.200.1.1 dev veth-bunker
 
-# 2. Запускаем локальный SOCKS5-мост в HTTP-прокси внутри бункера
-ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\$PROXY_URL" >/dev/null 2>&1 &
+# Локальный SOCKS5-мост внутри бункера -> внешний прокси
+ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\$GOST_UPSTREAM" >/dev/null 2>&1 &
+sleep 0.5
 
-# Полноценный UDP+TCP DNS для Node.js, Shopify CLI, cloudflared и Ruby
+# Полноценный UDP+TCP DNS для Node.js / Shopify CLI / Ruby
 ip netns exec \$NS /usr/local/bin/dnsproxy -l 127.0.0.1 -p 53 -u tcp://8.8.8.8:53 -u tcp://1.1.1.1:53 >/dev/null 2>&1 &
 
-# Проброс локальных Docker-портов (PostgreSQL 5433, Redis 6380, Mailcatcher 1026/1081)
+# Проброс локальных Docker-сервисов с хоста внутрь бункера (PostgreSQL 5433, Redis 6380, Mailcatcher 1026 & 1081)
 for PORT in 5433 6380 1026 1081; do
     /usr/local/bin/gost -L "tcp://10.200.1.1:\${PORT}/127.0.0.1:\${PORT}" >/dev/null 2>&1 &
     ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:\${PORT}/10.200.1.1:\${PORT}" >/dev/null 2>&1 &
-    ufw allow in on veth-host to any port \$PORT proto tcp >/dev/null 2>&1 || true
 done
 
-# 3. Запускаем tun2socks
+# 3. Запускаем tun2socks и переводим весь трафик бункера в tun0
 ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
-ip netns exec \$NS ip link set tun0 up
+ip netns exec \$NS ip link set dev tun0 up
+ip netns exec \$NS /usr/local/bin/tun2socks -device tun0 -proxy socks5://127.0.0.1:1080 -loglevel silent >/dev/null 2>&1 &
+sleep 0.5
 
-ip netns exec \$NS ip route add "\$RESOLVED_PROXY_IP/32" via 10.200.1.1 dev veth-bunker
 ip netns exec \$NS ip route add default dev tun0
-
-ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 --interface veth-bunker >/dev/null 2>&1 &
-sleep 1
 EOF
 sudo chmod +x /usr/local/bin/bunker-up.sh
 
-# 3. Визуальная маркировка профилей (красные рамки, заголовок [BUNKER] и настройка mise для Ruby LSP)
-sudo -u "$REAL_USER" python3 - "$REAL_HOME" << 'PYEOF'
-import json, os, sys, glob, base64, struct, zlib
+# 7. Правила UFW для моста и локальных портов Docker
+if command -v ufw >/dev/null 2>&1; then
+    sudo ufw allow in on veth-host to any port 53 >/dev/null 2>&1 || true
+    for PORT in 5433 6380 1026 1081; do
+        sudo ufw allow in on veth-host to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+    done
+fi
 
-home = sys.argv[1]
+# 8. Разрешение запуска бункера без ввода пароля sudo
+sudo tee /etc/sudoers.d/bunker-proxy >/dev/null <<EOF
+$REAL_USER ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/sbin/ip netns exec bunker *
+EOF
+sudo chmod 0440 /etc/sudoers.d/bunker-proxy
 
-# Поиск mise для Ruby LSP
-mise_bin = os.path.join(home, ".local/bin/mise")
-if not os.path.exists(mise_bin):
-    for p in ["/usr/local/bin/mise", "/usr/bin/mise", os.path.join(home, ".local/share/mise/bin/mise")]:
-        if os.path.exists(p):
-            mise_bin = p
-            break
+# 9. Перехватчики ссылок (/usr/local/bin/bunker-browser и /usr/local/bunker-bin/xdg-open)
+sudo tee /usr/local/bin/bunker-browser >/dev/null <<EOF
+#!/bin/bash
+unset DBUS_SESSION_BUS_ADDRESS
+exec google-chrome --user-data-dir="${REAL_HOME}/.chrome-bunker" --no-first-run "\$@" >/dev/null 2>&1 &
+EOF
+sudo chmod +x /usr/local/bin/bunker-browser
 
-# Настройка VS Code (Bunker)
-vs_dir = os.path.join(home, ".vscode-bunker/User")
-os.makedirs(vs_dir, exist_ok=True)
-vs_settings = os.path.join(vs_dir, "settings.json")
-try:
-    with open(vs_settings, "r", encoding="utf-8") as f:
-        vs_data = json.load(f)
-except Exception:
-    vs_data = {}
+sudo mkdir -p /usr/local/bunker-bin
+sudo tee /usr/local/bunker-bin/xdg-open >/dev/null <<EOF
+#!/bin/bash
+unset DBUS_SESSION_BUS_ADDRESS
+exec google-chrome --user-data-dir="${REAL_HOME}/.chrome-bunker" --no-first-run "\$@" >/dev/null 2>&1 &
+EOF
+sudo chmod +x /usr/local/bunker-bin/xdg-open
 
-vs_data["window.title"] = "🛡️ [BUNKER] ${dirty}${activeEditorShort}${separator}${rootName}"
-colors = vs_data.get("workbench.colorCustomizations", {})
+# 10. Настройка визуальных тем, mise (для Ruby LSP), BROWSER и PNG-иконок со щитом
+python3 - "$REAL_HOME" <<'PYEOF'
+import json, os, re, glob, shutil, struct, zlib
+
+real_home = os.sys.argv[1]
+
+# --- 10.1 Настройка профиля VS Code (Bunker) ---
+vscode_dir = os.path.join(real_home, ".vscode-bunker", "User")
+os.makedirs(vscode_dir, exist_ok=True)
+vscode_settings = os.path.join(vscode_dir, "settings.json")
+
+data = {}
+if os.path.exists(vscode_settings):
+    try:
+        with open(vscode_settings, "r", encoding="utf-8") as f:
+            clean = re.sub(r"//.*", "", f.read())
+            clean = re.sub(r",\s*([}\]])", r"\1", clean)
+            data = json.loads(clean)
+    except Exception:
+        data = {}
+
+data["window.title"] = "🛡️ [BUNKER] ${dirty}${activeEditorShort}${separator}${rootName}"
+colors = data.get("workbench.colorCustomizations", {})
 colors.update({
     "titleBar.activeBackground": "#7f1d1d",
     "titleBar.activeForeground": "#ffffff",
@@ -185,144 +221,175 @@ colors.update({
     "statusBar.foreground": "#ffffff",
     "activityBar.border": "#ef4444"
 })
-vs_data["workbench.colorCustomizations"] = colors
+data["workbench.colorCustomizations"] = colors
+
+# Поиск mise для Ruby LSP
+mise_bin = shutil.which("mise") or os.path.join(real_home, ".local", "bin", "mise")
+if not os.path.exists(mise_bin):
+    for p in ["/usr/local/bin/mise", "/usr/bin/mise", os.path.join(real_home, ".local", "share", "mise", "bin", "mise")]:
+        if os.path.exists(p):
+            mise_bin = p
+            break
 
 if os.path.exists(mise_bin):
-    vs_data["rubyLsp.rubyVersionManager"] = {
+    data["rubyLsp.rubyVersionManager"] = {
         "identifier": "mise",
         "miseExecutablePath": mise_bin
     }
-env = vs_data.get("terminal.integrated.env.linux", {})
-env["PATH"] = os.path.join(home, ".local/share/mise/shims:") + "${env:PATH}"
-vs_data["terminal.integrated.env.linux"] = env
 
-with open(vs_settings, "w", encoding="utf-8") as f:
-    json.dump(vs_data, f, indent=4, ensure_ascii=False)
+# Проброс /usr/local/bunker-bin, mise shims и BROWSER в терминал VS Code (Bunker)
+env = data.setdefault("terminal.integrated.env.linux", {})
+env["BROWSER"] = "/usr/local/bin/bunker-browser"
+mise_shims = os.path.join(real_home, ".local", "share", "mise", "shims")
+cur_path = env.get("PATH", "${env:PATH}")
+prefix_parts = ["/usr/local/bunker-bin"]
+if os.path.isdir(mise_shims):
+    prefix_parts.append(mise_shims)
+for p in reversed(prefix_parts):
+    if p not in cur_path:
+        cur_path = f"{p}:{cur_path}"
+env["PATH"] = cur_path
 
-# Настройка Chrome (Bunker)
-ch_dir = os.path.join(home, ".chrome-bunker/Default")
-os.makedirs(ch_dir, exist_ok=True)
-ch_prefs = os.path.join(ch_dir, "Preferences")
-try:
-    with open(ch_prefs, "r", encoding="utf-8") as f:
-        ch_data = json.load(f)
-except Exception:
-    ch_data = {}
+with open(vscode_settings, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4, ensure_ascii=False)
 
-ch_data.setdefault("profile", {})["name"] = "🛡️ BUNKER"
-ch_data.setdefault("browser", {}).setdefault("theme", {})["user_color2"] = -8446691
+# --- 10.2 Настройка профиля Chrome (Bunker) ---
+chrome_pref_dir = os.path.join(real_home, ".chrome-bunker", "Default")
+os.makedirs(chrome_pref_dir, exist_ok=True)
+chrome_pref = os.path.join(chrome_pref_dir, "Preferences")
 
-with open(ch_prefs, "w", encoding="utf-8") as f:
-    json.dump(ch_data, f, indent=2, ensure_ascii=False)
+cdata = {}
+if os.path.exists(chrome_pref):
+    try:
+        with open(chrome_pref, "r", encoding="utf-8") as f:
+            cdata = json.load(f)
+    except Exception:
+        cdata = {}
 
-# Генерация PNG-иконок со щитом для меню Zorin OS
-icons_dir = os.path.join(home, ".local/share/icons/hicolor/128x128/apps")
+cdata.setdefault("profile", {})["name"] = "🛡️ BUNKER"
+cdata.setdefault("browser", {}).setdefault("theme", {})["user_color2"] = -8446691
+
+with open(chrome_pref, "w", encoding="utf-8") as f:
+    json.dump(cdata, f, indent=2, ensure_ascii=False)
+
+# --- 10.3 Генерация PNG-иконок 128x128 со щитом ---
+icons_dir = os.path.join(real_home, ".local", "share", "icons", "hicolor", "128x128", "apps")
 os.makedirs(icons_dir, exist_ok=True)
 
 def find_icon(names):
     for name in names:
         for base in ["/usr/share/icons", "/usr/share/pixmaps"]:
             matches = glob.glob(f"{base}/**/{name}*.png", recursive=True)
-            matches.sort(key=lambda x: ("256" in x, "128" in x, len(x)), reverse=True)
+            matches.sort(key=lambda x: ("128" in x, "256" in x, len(x)), reverse=True)
             if matches:
                 return matches[0]
     return ""
 
-def make_png_icon(src_path, out_path, base_rgb):
+def make_png_badge(src_png, out_png, base_rgb):
     try:
         from PIL import Image, ImageDraw
-        size = 128
-        canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(canvas)
-        if src_path and os.path.exists(src_path):
-            icon = Image.open(src_path).convert("RGBA").resize((104, 104), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        if src_png and os.path.exists(src_png):
+            icon = Image.open(src_png).convert("RGBA").resize((104, 104), Image.LANCZOS)
             canvas.paste(icon, (12, 12), icon)
         else:
-            draw.ellipse((8, 8, 120, 120), fill=base_rgb + (255,))
+            draw_bg = ImageDraw.Draw(canvas)
+            draw_bg.ellipse((10, 10, 118, 118), fill=base_rgb + (255,))
+        draw = ImageDraw.Draw(canvas)
         draw.ellipse((4, 4, 124, 124), outline=(220, 38, 38, 255), width=6)
-        shield = [(98, 68), (122, 76), (122, 96), (98, 122), (74, 96), (74, 76)]
+        shield = [(98, 72), (120, 80), (120, 98), (109, 112), (98, 122), (87, 112), (76, 98), (76, 80)]
         draw.polygon(shield, fill=(153, 27, 27, 255), outline=(255, 255, 255, 255))
-        canvas.save(out_path, "PNG")
+        draw.line([(90, 97), (96, 104), (108, 90)], fill=(255, 255, 255, 255), width=4)
+        canvas.save(out_png, "PNG")
     except Exception:
         w, h = 128, 128
-        raw = bytearray()
+        raw_rows = []
         for y in range(h):
-            raw.append(0)
+            row = bytearray([0])
             for x in range(w):
                 dx, dy = x - 64, y - 64
-                dist2 = dx*dx + dy*dy
-                if 54*54 <= dist2 <= 62*62:
-                    raw.extend([220, 38, 38, 255])
-                elif dist2 < 54*54:
-                    raw.extend([base_rgb[0], base_rgb[1], base_rgb[2], 255])
+                dist = (dx*dx + dy*dy) ** 0.5
+                if 76 <= x <= 120 and 72 <= y <= 122:
+                    row.extend([153, 27, 27, 255])
+                elif 56 <= dist <= 62:
+                    row.extend([220, 38, 38, 255])
+                elif dist < 56:
+                    row.extend([base_rgb[0], base_rgb[1], base_rgb[2], 255])
                 else:
-                    raw.extend([0, 0, 0, 0])
-        def chunk(tag, data):
-            return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-        png = bytes([137, 80, 78, 71, 13, 10, 26, 10])
-        png += chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
-        png += chunk(b"IDAT", zlib.compress(bytes(raw)))
-        png += chunk(b"IEND", b"")
-        with open(out_path, "wb") as f:
-            f.write(png)
+                    row.extend([0, 0, 0, 0])
+            raw_rows.append(bytes(row))
+        raw_data = b"".join(raw_rows)
+        def chunk(tag, data_bytes):
+            return struct.pack("!I", len(data_bytes)) + tag + data_bytes + struct.pack("!I", zlib.crc32(tag + data_bytes) & 0xffffffff)
+        png_header = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+        ihdr = chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        idat = chunk(b"IDAT", zlib.compress(raw_data))
+        iend = chunk(b"IEND", b"")
+        with open(out_png, "wb") as f:
+            f.write(png_header + ihdr + idat + iend)
 
-make_png_icon(find_icon(["google-chrome", "chrome"]), os.path.join(icons_dir, "chrome-bunker.png"), (234, 67, 53))
-make_png_icon(find_icon(["visual-studio-code", "vscode", "code"]), os.path.join(icons_dir, "vscode-bunker.png"), (0, 122, 204))
+make_png_badge(find_icon(["google-chrome", "chrome"]), os.path.join(icons_dir, "chrome-bunker.png"), (234, 67, 53))
+make_png_badge(find_icon(["visual-studio-code", "vscode", "code"]), os.path.join(icons_dir, "vscode-bunker.png"), (0, 122, 204))
 PYEOF
 
-# 4. Создаем ярлыки в меню приложений
-APPS_DIR="$REAL_HOME/.local/share/applications"
-sudo -u "$REAL_USER" mkdir -p "$APPS_DIR"
+sudo chown -R "$REAL_USER:$REAL_USER" "$REAL_HOME/.vscode-bunker" "$REAL_HOME/.chrome-bunker" "$REAL_HOME/.local/share/icons"
 
-sudo -u "$REAL_USER" tee "$APPS_DIR/chrome-bunker.desktop" > /dev/null << EOF
+# 11. Создание ярлыков приложений Zorin OS
+APPS_DIR="$REAL_HOME/.local/share/applications"
+mkdir -p "$APPS_DIR"
+
+cat > "$APPS_DIR/chrome-bunker.desktop" <<EOF
 [Desktop Entry]
 Name=Chrome (Bunker)
-Comment=Isolated Google Chrome via Proxy
-Exec=bash -c 'ip netns list | grep -q "^bunker" || pkexec /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u $REAL_USER google-chrome --user-data-dir="$REAL_HOME/.chrome-bunker" --no-first-run'
-Icon=chrome-bunker
+Comment=Изолированный Chrome через прокси
+Exec=bash -c "ip netns list | grep -q bunker || sudo /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u $REAL_USER DISPLAY=\$DISPLAY XAUTHORITY=\$XAUTHORITY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS google-chrome --user-data-dir=$REAL_HOME/.chrome-bunker --no-first-run"
+Icon=$REAL_HOME/.local/share/icons/hicolor/128x128/apps/chrome-bunker.png
 Terminal=false
 Type=Application
 Categories=Network;WebBrowser;
 EOF
 
-sudo -u "$REAL_USER" tee "$APPS_DIR/vscode-bunker.desktop" > /dev/null << EOF
+cat > "$APPS_DIR/vscode-bunker.desktop" <<EOF
 [Desktop Entry]
 Name=VS Code (Bunker)
-Comment=Isolated VS Code via Proxy
-Exec=bash -c 'ip netns list | grep -q "^bunker" || pkexec /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u $REAL_USER env PATH="$REAL_HOME/.local/share/mise/shims:$REAL_HOME/.local/bin:\$PATH" code --user-data-dir="$REAL_HOME/.vscode-bunker"'
-Icon=vscode-bunker
+Comment=Изолированный VS Code через прокси
+Exec=bash -c "ip netns list | grep -q bunker || sudo /usr/local/bin/bunker-up.sh; sudo ip netns exec bunker sudo -u $REAL_USER DISPLAY=\$DISPLAY XAUTHORITY=\$XAUTHORITY WAYLAND_DISPLAY=\$WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS env PATH=/usr/local/bunker-bin:$REAL_HOME/.local/share/mise/shims:\$PATH BROWSER=/usr/local/bin/bunker-browser code --user-data-dir=$REAL_HOME/.vscode-bunker"
+Icon=$REAL_HOME/.local/share/icons/hicolor/128x128/apps/vscode-bunker.png
 Terminal=false
 Type=Application
 Categories=Development;IDE;
 EOF
 
-sudo -u "$REAL_USER" tee "$APPS_DIR/bunker-stop.desktop" > /dev/null << EOF
+cat > "$APPS_DIR/bunker-stop.desktop" <<EOF
 [Desktop Entry]
 Name=Stop Bunker Proxy
-Comment=Shutdown isolated bunker network
-Exec=pkexec /usr/local/bin/bunker-down.sh
-Icon=security-high
+Comment=Остановить изолированный сетевой бункер
+Exec=sudo /usr/local/bin/bunker-down.sh
+Icon=process-stop
 Terminal=false
 Type=Application
-Categories=System;
+Categories=System;Network;
 EOF
 
-# Разрешаем беспарольный запуск только bunker-up/down и ip netns exec bunker для текущего пользователя
-sudo tee /etc/sudoers.d/bunker-nopasswd > /dev/null << EOF
-$REAL_USER ALL=(root) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/sbin/ip netns exec bunker *
-EOF
-sudo chmod 0440 /etc/sudoers.d/bunker-nopasswd
+chmod +x "$APPS_DIR/chrome-bunker.desktop" "$APPS_DIR/vscode-bunker.desktop" "$APPS_DIR/bunker-stop.desktop"
+update-desktop-database "$APPS_DIR" 2>/dev/null || true
+gtk-update-icon-cache -f -t "$REAL_HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
-sudo -u "$REAL_USER" gtk-update-icon-cache -f -t "$REAL_HOME/.local/share/icons/hicolor" 2>/dev/null || true
-sudo -u "$REAL_USER" update-desktop-database "$APPS_DIR" 2>/dev/null || true
-
-# 5. Запускаем и тестируем
-echo "🔄 Запускаем бункер и проверяем связь через прокси..."
+echo "🔄 Запускаем бункер и проверяем связь через прокси и локальные порты..."
 sudo /usr/local/bin/bunker-up.sh
-EXT_IP=$(sudo ip netns exec bunker curl -s --max-time 10 https://api.ipify.org || true)
+sleep 1
 
+EXT_IP=$(sudo ip netns exec bunker curl -s -m 8 https://api.ipify.org || true)
 if [ -n "$EXT_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $EXT_IP"
 else
-    echo "⚠️  Внимание: не удалось получить внешний IP при проверке. Проверьте данные прокси."
+    echo "⚠️  Не удалось получить внешний IP через api.ipify.org (проверьте данные прокси)."
 fi
+
+for PORT in 5433 6380 1026 1081; do
+    if sudo ip netns exec bunker nc -zv -w 1 127.0.0.1 "$PORT" >/dev/null 2>&1; then
+        echo "✔️  Локальный порт $PORT доступен внутри бункера."
+    else
+        echo "ℹ️  Локальный порт $PORT сейчас не активен на хосте (заработает автоматически после старта Docker-контейнера)."
+    fi
+done
