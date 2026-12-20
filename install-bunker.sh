@@ -1,7 +1,7 @@
 #!/bin/bash
 
 echo "=================================================="
-echo "   Установка изолированного Proxy-бункера (v14)"
+echo "   Установка изолированного Proxy-бункера (v15)"
 echo "=================================================="
 echo ""
 
@@ -51,7 +51,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (DNS через TLS на 1.1.1.1:853 через SOCKS5)
+# 2. Создаем скрипт запуска (TCP DNS проброс на 8.8.8.8:53 через SOCKS5 без gost dns://)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -110,15 +110,18 @@ fi
 # 1. Запускаем SOCKS5-мост
 ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\${DIRECT_PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
-# 2. Запускаем DNS-мост через DNS-over-TLS (1.1.1.1:853 и 8.8.8.8:853) поверх SOCKS5
-ip netns exec \$NS /usr/local/bin/gost -L "dns://127.0.0.1:53?mode=tls&dns=1.1.1.1:853,8.8.8.8:853" -F "socks5://127.0.0.1:1080" >/var/log/bunker-dns.log 2>&1 &
+# 2. Запускаем простой TCP-проброс порта 53 на 8.8.8.8:53 через SOCKS5
+ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:53/8.8.8.8:53" -F "socks5://127.0.0.1:1080" >/var/log/bunker-dns.log 2>&1 &
 
 # 3. Запускаем tun2socks
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
 
-# Настраиваем локальный DNS внутри бункера
+# Настраиваем DNS внутри бункера с принудительным использованием TCP (use-vc)
 mkdir -p /etc/netns/\$NS
-echo "nameserver 127.0.0.1" > /etc/netns/\$NS/resolv.conf
+cat << DNS_EOF > /etc/netns/\$NS/resolv.conf
+nameserver 127.0.0.1
+options use-vc
+DNS_EOF
 
 sleep 1
 EOF
@@ -185,6 +188,6 @@ TEST_IP=$(sudo ip netns exec bunker curl -s --max-time 8 https://api.ipify.org)
 if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
-    echo "⚠️  Связь не прошла. Тест резолвинга через 127.0.0.1:"
-    sudo ip netns exec bunker dig +time=3 api.ipify.org @127.0.0.1 2>&1 | tail -n 8
+    echo "⚠️  Связь не прошла. Логи DNS:"
+    cat /var/log/bunker-dns.log 2>/dev/null | tail -n 5
 fi
