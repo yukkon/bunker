@@ -2,8 +2,8 @@
 set -e
 
 echo "====================================================="
-echo "🛡️  Установщик изолированного прокси-бункера (v19)"
-echo "   Zorin OS / Ubuntu • Chrome + VS Code + Docker DB"
+echo "🛡️  Установщик изолированного прокси-бункера (v20)"
+echo "   Zorin OS / Ubuntu • Chrome + VS Code + Postgres/Redis"
 echo "====================================================="
 echo ""
 
@@ -100,9 +100,11 @@ ip link set veth-host up
 ip netns exec \$NS ip addr add 10.200.1.2/24 dev veth-bunker
 ip netns exec \$NS ip link set veth-bunker up
 
+# Правила фаервола (UFW + iptables) для выхода прокси, PostgreSQL (5433) и Redis (6379)
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
     ufw route allow in on veth-host >/dev/null 2>&1 || true
     ufw allow in on veth-host to any port 5433 proto tcp >/dev/null 2>&1 || true
+    ufw allow in on veth-host to any port 6379 proto tcp >/dev/null 2>&1 || true
 fi
 iptables -C FORWARD -s 10.200.1.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -s 10.200.1.0/24 -j ACCEPT
 iptables -C FORWARD -d 10.200.1.0/24 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -d 10.200.1.0/24 -j ACCEPT
@@ -121,14 +123,22 @@ nameserver 127.0.0.1
 options use-vc
 DNS_EOF
 
+# 1. Запускаем локальный мост SOCKS5 внутри бункера -> внешний HTTP прокси
 ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "\${PROXY_URL}" >/dev/null 2>&1 &
 sleep 0.5
 
+# 2. Проброс TCP-DNS (127.0.0.1:53 -> 8.8.8.8:53 через SOCKS5)
 ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:53/8.8.8.8:53" -F "socks5://127.0.0.1:1080" >/dev/null 2>&1 &
 
+# Проброс локального Docker PostgreSQL (5433) с хоста внутрь бункера
 /usr/local/bin/gost -L "tcp://10.200.1.1:5433/127.0.0.1:5433" >/dev/null 2>&1 &
 ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:5433/10.200.1.1:5433" >/dev/null 2>&1 &
 
+# Проброс локального Docker Redis (6379) с хоста внутрь бункера
+/usr/local/bin/gost -L "tcp://10.200.1.1:6379/127.0.0.1:6379" >/dev/null 2>&1 &
+ip netns exec \$NS /usr/local/bin/gost -L "tcp://127.0.0.1:6379/10.200.1.1:6379" >/dev/null 2>&1 &
+
+# 3. Запускаем tun2socks внутри бункера
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 --interface veth-bunker >/dev/null 2>&1 &
 sleep 1
 EOF
@@ -309,8 +319,14 @@ fi
 if sudo ip netns exec bunker nc -z -w 2 127.0.0.1 5433 2>/dev/null; then
     echo "✅ Локальный PostgreSQL (порт 5433) доступен внутри бункера."
 else
-    echo "ℹ️  Локальный порт 5433 сейчас не слушается на хосте (запустите Docker с БД при необходимости)."
+    echo "ℹ️  Локальный порт 5433 сейчас не слушается на хосте."
+fi
+
+if sudo ip netns exec bunker nc -z -w 2 127.0.0.1 6379 2>/dev/null; then
+    echo "✅ Локальный Redis (порт 6379) доступен внутри бункера."
+else
+    echo "ℹ️  Локальный порт 6379 сейчас не слушается на хосте."
 fi
 
 echo ""
-echo "🎉 Готово! Ярлыки Chrome (Bunker) и VS Code (Bunker) с PNG-иконками обновлены."
+echo "🎉 Готово! Ярлыки, проброс БД (5433) и Redis (6379) полностью настроены."
