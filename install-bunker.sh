@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "========================================================"
-echo "🛡️  УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА (ЭТАЛОННАЯ ВЕРСИЯ 41)"
+echo "🛡️  УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА (рабочая сборка)"
 echo "========================================================"
 
 # 1. Интерактивный ввод прокси или авто-подхват из /etc/bunker/proxy.conf
@@ -70,7 +70,7 @@ PROXY_PASS="${PROXY_PASS}"
 EOF
 sudo chmod 600 /etc/bunker/proxy.conf
 
-# 6. Создание структуры профилей VS Code и Chrome (~/.bunker-profiles, без переноса ~/.claude)
+# 6. Создание структуры профилей VS Code и Chrome (~/.bunker-profiles)
 mkdir -p \
   "${BUNKER_PROFILES}/vscode/User" \
   "${BUNKER_PROFILES}/chrome" \
@@ -89,7 +89,7 @@ if [ -d "${REAL_HOME}/.chrome-bunker" ] && [ -z "$(ls -A "${BUNKER_PROFILES}/chr
   cp -a "${REAL_HOME}/.chrome-bunker/." "${BUNKER_PROFILES}/chrome/"
 fi
 
-# Очистка следов расширения Claude в обычном профиле VS Code (~/.config/Code), не запуская его
+# Очистка следов расширения Claude в обычном профиле VS Code (~/.config/Code)
 rm -rf \
   "${REAL_HOME}/.config/Code/User/globalStorage/anthropic."* \
   "${REAL_HOME}/.config/Code/User/globalStorage/state.vscdb"* \
@@ -97,14 +97,15 @@ rm -rf \
   "${REAL_HOME}/.config/Code/Session Storage/"* 2>/dev/null || true
 
 # Симлинк gem для совместимости с mise / RubyGems при переопределении XDG_DATA_HOME
-mkdir -p "${REAL_HOME}/.local/share/gem"
+mkdir -p "${REAL_HOME}/.local/share/gem/ruby/3.4.0"
 rm -rf "${BUNKER_PROFILES}/secrets/data/gem"
 ln -s "${REAL_HOME}/.local/share/gem" "${BUNKER_PROFILES}/secrets/data/gem"
 
 chown -R "${REAL_USER}:${REAL_USER}" "${BUNKER_PROFILES}"
 
 # 7. Основной скрипт запуска сети /usr/local/bin/bunker-up.sh
-# Точная логика вашего рабочего /usr/local/bin/bunker-up.sh + проброс портов Docker через ядро (iptables DNAT) без конфликта с 0.0.0.0
+# Проверенная на системе схема: gost-мосты 10.200.1.1 <-> 127.0.0.1 для порты Docker,
+# dnsproxy для DNS, tun2socks для всего остального трафика.
 sudo tee /usr/local/bin/bunker-up.sh >/dev/null <<'EOF'
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -117,9 +118,8 @@ pkill -f "gost -L" 2>/dev/null || true
 pkill -f "tun2socks.*tun0" 2>/dev/null || true
 pkill -f "dnsproxy -l 127.0.0.1" 2>/dev/null || true
 
-# Включаем форвардинг, route_localnet и NAT на хосте + разрешаем транзит в UFW
+# Форвардинг и NAT на хосте + разрешаем транзит в UFW
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1
 if command -v ufw >/dev/null 2>&1; then
     ufw route allow in on veth-host >/dev/null 2>&1 || true
     ufw route allow out on veth-host >/dev/null 2>&1 || true
@@ -157,7 +157,7 @@ ip netns exec $NS ip tuntap add mode tun dev tun0
 ip netns exec $NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec $NS ip link set dev tun0 up
 
-# Прямой маршрут ТОЛЬКО к IP вашего прокси-сервера через veth-bunker
+# Прямой маршрут ТОЛЬКО к IP прокси через veth-bunker
 ip netns exec $NS ip route add "$RESOLVED_PROXY_IP"/32 via 10.200.1.1 dev veth-bunker
 
 # Весь остальной трафик идёт строго в tun0
@@ -169,25 +169,26 @@ else
     DIRECT_PROXY_URL="http://${RESOLVED_PROXY_IP}:${PROXY_PORT}"
 fi
 
-# 1. Запускаем SOCKS5-мост внутри бункера -> внешний HTTP-прокси
+# 1. SOCKS5-мост внутри бункера -> внешний HTTP-прокси
 ip netns exec $NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "${DIRECT_PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
-# 2. Полноценный UDP+TCP DNS для Node.js / Shopify CLI
+# 2. Мост Redis 6379 (хост <-> бункер)
+/usr/local/bin/gost -L "tcp://10.200.1.1:6379/127.0.0.1:6379" >/dev/null 2>&1 &
+ip netns exec $NS /usr/local/bin/gost -L "tcp://127.0.0.1:6379/10.200.1.1:6379" >/dev/null 2>&1 &
+
+# 3. Полноценный UDP+TCP DNS для Node.js / Shopify CLI / curl
 ip netns exec $NS /usr/local/bin/dnsproxy -l 127.0.0.1 -p 53 -u tcp://8.8.8.8:53 -u tcp://1.1.1.1:53 >/dev/null 2>&1 &
 
-# 3. Мосты к Docker-сервисам хоста (6379, 5433, 6380, 1026, 1081):
-# На хосте используем iptables DNAT (без занятия сокетов, чтобы не блокировать 0.0.0.0 в Docker Compose),
-# а внутри бункера пробрасываем 127.0.0.1:PORT -> 10.200.1.1:PORT
-for PORT in 6379 5433 6380 1026 1081; do
-  iptables -t nat -C PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}" 2>/dev/null || \
-    iptables -t nat -A PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}"
+# 4. Мосты к Docker-сервисам хоста (Postgres 5433, Redis 6380, Mailcatcher 1026/1081)
+for PORT in 5433 6380 1026 1081; do
+  /usr/local/bin/gost -L "tcp://10.200.1.1:${PORT}/127.0.0.1:${PORT}" >/dev/null 2>&1 &
   ip netns exec $NS /usr/local/bin/gost -L "tcp://127.0.0.1:${PORT}/10.200.1.1:${PORT}" >/dev/null 2>&1 &
 done
 
-# 4. Запускаем tun2socks
+# 5. tun2socks: весь трафик бункера -> SOCKS5 -> HTTP-прокси
 ip netns exec $NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
 
-# 5. Настраиваем DNS внутри бункера с принудительным использованием TCP (use-vc)
+# 6. DNS внутри бункера с принудительным TCP (use-vc)
 mkdir -p /etc/netns/$NS
 cat << DNS_EOF > /etc/netns/$NS/resolv.conf
 nameserver 127.0.0.1
@@ -201,15 +202,16 @@ sudo chmod 700 /usr/local/bin/bunker-up.sh
 # 8. Скрипт остановки бункера (/usr/local/bin/bunker-down.sh)
 sudo tee /usr/local/bin/bunker-down.sh >/dev/null <<'EOF'
 #!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 pkill -f "tun2socks.*tun0" 2>/dev/null || true
-pkill -f "gost -L" 2>/dev/null || true
 pkill -f "dnsproxy -l 127.0.0.1" 2>/dev/null || true
+pkill -f "gost -L" 2>/dev/null || true
 ip netns del bunker 2>/dev/null || true
 ip link del veth-host 2>/dev/null || true
 EOF
 sudo chmod 755 /usr/local/bin/bunker-down.sh
 
-# 9. Настройка беспарольного sudo (как в вашем /etc/sudoers.d/bunker)
+# 9. Настройка беспарольного sudo
 sudo rm -f /etc/sudoers.d/bunker /etc/sudoers.d/bunker-nopasswd
 echo "${REAL_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/sbin/ip netns exec bunker *, /sbin/ip netns exec bunker *, /usr/bin/ip netns exec bunker *" | sudo tee /etc/sudoers.d/bunker-nopasswd >/dev/null
 sudo chmod 0440 /etc/sudoers.d/bunker-nopasswd
@@ -231,7 +233,8 @@ exec google-chrome --user-data-dir="${BUNKER_PROFILES}/chrome" --password-store=
 EOF
 sudo chmod +x /usr/local/bin/bunker-browser
 
-# 11. Эталонный /usr/local/bin/in-bunker (+ симлинк bunker-run)
+# 11. /usr/local/bin/in-bunker (+ симлинк bunker-run)
+# Изолированное окружение: свой HOME-профили, XDG, mise + RubyGems для Ruby LSP.
 sudo tee /usr/local/bin/in-bunker >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -250,6 +253,8 @@ mkdir -p \
   "${BUNKER_PROFILES}/secrets/data" \
   "${BUNKER_PROFILES}/secrets/config"
 
+MISE_RUBY_GEMS=$(ls -d "${TARGET_HOME}/.local/share/mise/installs/ruby/"*/lib/ruby/gems/*/ 2>/dev/null | sort -V | tail -1)
+
 exec sudo ip netns exec bunker sudo -u "$TARGET_USER" \
   /usr/bin/env \
     HOME="$TARGET_HOME" \
@@ -262,12 +267,11 @@ exec sudo ip netns exec bunker sudo -u "$TARGET_USER" \
     MISE_CONFIG_DIR="${TARGET_HOME}/.config/mise" \
     MISE_CACHE_DIR="${TARGET_HOME}/.cache/mise" \
     GEM_HOME="${TARGET_HOME}/.local/share/gem/ruby/3.4.0" \
-    GEM_PATH="${TARGET_HOME}/.local/share/gem/ruby/3.4.0:${TARGET_HOME}/.local/share/mise/installs/ruby/3.4.8/lib/ruby/gems/3.4.0" \
+    GEM_PATH="${TARGET_HOME}/.local/share/gem/ruby/3.4.0:${MISE_RUBY_GEMS%/}" \
     GNOME_KEYRING_CONTROL="" \
     SSH_AUTH_SOCK="" \
     DBUS_SESSION_BUS_ADDRESS="" \
     DISPLAY="${DISPLAY:-:0}" \
-    XAUTHORITY="${XAUTHORITY:-}" \
     WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$TARGET_USER")}" \
     "$@"
@@ -276,7 +280,7 @@ sudo chmod 755 /usr/local/bin/in-bunker
 sudo rm -f /usr/local/bin/bunker-run
 sudo ln -s /usr/local/bin/in-bunker /usr/local/bin/bunker-run
 
-# 12. Эталонный /usr/local/bin/check-bunker
+# 12. /usr/local/bin/check-bunker
 sudo tee /usr/local/bin/check-bunker >/dev/null <<'EOF'
 #!/usr/bin/env bash
 echo "=== 🛡️ ПРОВЕРКА ИЗОЛИРОВАННОГО БУНКЕРА ==="
@@ -335,7 +339,7 @@ done
 EOF
 sudo chmod 755 /usr/local/bin/check-bunker
 
-# 13. Визуальное оформление: бордовая тема Chrome, настройки VS Code + mise и иконки со щитом
+# 13. Визуальное оформление: chrome-тема, настройки VS Code (mise + Ruby LSP), иконки со щитом
 sudo mkdir -p /usr/local/share/icons/bunker
 sudo python3 - "${REAL_HOME}" <<'PYEOF'
 import sys, json, os, shutil, glob
@@ -394,8 +398,13 @@ data["workbench.colorCustomizations"] = {
     "activityBar.foreground": "#FFFFFF"
 }
 
-mise_bin = shutil.which("mise") or os.path.expanduser("~/.local/bin/mise")
-if os.path.exists(mise_bin):
+mise_candidates = [
+    os.path.join(user_home, ".local/bin/mise"),
+    "/usr/local/bin/mise",
+    shutil.which("mise") or "",
+]
+mise_bin = next((p for p in mise_candidates if p and os.path.exists(p)), None)
+if mise_bin:
     data["rubyLsp.rubyVersionManager"] = {"identifier": "mise", "miseExecutablePath": mise_bin}
 if os.path.exists(os.path.join(user_home, "_dev_/popup_app/web/Gemfile")):
     data["rubyLsp.bundleGemfile"] = "${workspaceFolder}/web/Gemfile"
@@ -440,7 +449,7 @@ PYEOF
 
 chown -R "${REAL_USER}:${REAL_USER}" "${BUNKER_PROFILES}"
 
-# 14. Системные ярлыки в меню приложений (и очистка старых дубликатов)
+# 14. Системные ярлыки в меню приложений
 sudo find /usr/share/applications/ "${REAL_HOME}/.local/share/applications/" "${REAL_HOME}/Desktop/" -maxdepth 1 -name "*bunker*.desktop" -delete 2>/dev/null || true
 
 sudo tee /usr/share/applications/chrome-bunker.desktop >/dev/null <<EOF
