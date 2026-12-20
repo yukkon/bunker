@@ -34,7 +34,7 @@ else
     PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
 fi
 
-# 1. Проверка утилит (с правильным флагом -V для gost)
+# 1. Проверка утилит
 if [ ! -x /usr/local/bin/tun2socks ] || [ ! -x /usr/local/bin/gost ]; then
     echo "📥 Скачиваем недостающие утилиты..."
     sudo apt-get update -qq && sudo apt-get install -y -qq wget unzip curl >/dev/null 2>&1
@@ -55,10 +55,10 @@ if [ ! -x /usr/local/bin/tun2socks ] || [ ! -x /usr/local/bin/gost ]; then
         sudo chmod +x /usr/local/bin/gost
     fi
 else
-    echo "✔️  Утилиты tun2socks и gost уже установлены, пропускаем загрузку."
+    echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (убрали лишний флаг -interface у tun2socks)
+# 2. Создаем скрипт запуска (исправлено зацикливание маршрута на 10.200.1.1 и двойные дефисы)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -68,7 +68,7 @@ ip netns del \$NS 2>/dev/null
 ip link del veth-host 2>/dev/null
 pkill -f "gost -L socks5://10.200.1.1:1080" 2>/dev/null
 
-# Запускаем SOCKS5 мост + DNS-сервер (TCP over HTTP proxy) на хосте
+# Запускаем SOCKS5 мост + DNS-сервер на хосте
 /usr/local/bin/gost -L "socks5://10.200.1.1:1080" -L "dns://10.200.1.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
 ip netns add \$NS
@@ -86,14 +86,16 @@ ip netns exec \$NS ip link set veth-bunker up
 ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
+
+# Важно: явный маршрут до моста 10.200.1.1 через veth-bunker, а остальной трафик в tun0
+ip netns exec \$NS ip route add 10.200.1.1/32 dev veth-bunker
 ip netns exec \$NS ip route add default dev tun0
 
-# Указываем локальный DNS-мост внутри бункера
 mkdir -p /etc/netns/\$NS
 echo "nameserver 10.200.1.1" > /etc/netns/\$NS/resolv.conf
 
-# Запускаем tun2socks (без -interface)
-ip netns exec \$NS /usr/local/bin/tun2socks -device tun0 -proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
+# Запускаем tun2socks с двойными дефисами (--device и --proxy)
+ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
 sleep 1
 EOF
 sudo chmod 700 /usr/local/bin/bunker-up.sh
@@ -159,9 +161,12 @@ TEST_IP=$(sudo ip netns exec bunker curl -s --max-time 8 https://api.ipify.org)
 if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
-    echo "⚠️  Бункер создан, но интернет не прошел. Логи для проверки:"
-    echo "--- GOST ---"
+    echo "⚠️  Связь не прошла. Диагностика:"
+    echo "--- Прямой тест прокси через GOST ---"
+    curl -s --max-time 5 -x socks5h://10.200.1.1:1080 https://api.ipify.org || echo "Ошибка подключения к вашему HTTP-прокси (проверьте логин/пароль/IP/порт)"
+    echo ""
+    echo "--- GOST LOG ---"
     cat /var/log/bunker-gost.log 2>/dev/null | tail -n 5
-    echo "--- TUN2SOCKS ---"
+    echo "--- TUN2SOCKS LOG ---"
     cat /var/log/bunker-tun.log 2>/dev/null | tail -n 5
 fi
