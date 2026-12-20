@@ -26,7 +26,7 @@ echo ""
 REAL_USER=${SUDO_USER:-$USER}
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 
-echo "⚙️  Проверяем и настраиваем бункер для $REAL_USER..."
+echo "⚙️  Настраиваем бункер для $REAL_USER..."
 
 if [ -n "$PROXY_USER" ]; then
     PROXY_URL="http://${PROXY_USER}:${PROXY_PASS}@${PROXY_IP}:${PROXY_PORT}"
@@ -34,28 +34,31 @@ else
     PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
 fi
 
-# 1. Проверка и переустановка утилит (на случай если скачались битые файлы)
-sudo apt-get update -qq && sudo apt-get install -y -qq wget unzip curl >/dev/null 2>&1
-HOST="https://github.com"
+# 1. Проверка утилит (с правильным флагом -V для gost)
+if [ ! -x /usr/local/bin/tun2socks ] || [ ! -x /usr/local/bin/gost ]; then
+    echo "📥 Скачиваем недостающие утилиты..."
+    sudo apt-get update -qq && sudo apt-get install -y -qq wget unzip curl >/dev/null 2>&1
+    HOST="https://github.com"
 
-if ! /usr/local/bin/tun2socks -version >/dev/null 2>&1; then
-    echo "📥 Скачиваем tun2socks..."
-    wget -q "${HOST}/xjasonlyu/tun2socks/releases/latest/download/tun2socks-linux-amd64.zip" -O /tmp/tun2socks.zip
-    unzip -q -o /tmp/tun2socks.zip -d /tmp/
-    sudo mv -f /tmp/tun2socks-linux-amd64 /usr/local/bin/tun2socks
-    sudo chmod +x /usr/local/bin/tun2socks
-    rm -f /tmp/tun2socks.zip
+    if [ ! -x /usr/local/bin/tun2socks ]; then
+        wget -q "${HOST}/xjasonlyu/tun2socks/releases/latest/download/tun2socks-linux-amd64.zip" -O /tmp/tun2socks.zip
+        unzip -q -o /tmp/tun2socks.zip -d /tmp/
+        sudo mv -f /tmp/tun2socks-linux-amd64 /usr/local/bin/tun2socks
+        sudo chmod +x /usr/local/bin/tun2socks
+        rm -f /tmp/tun2socks.zip
+    fi
+
+    if [ ! -x /usr/local/bin/gost ]; then
+        wget -q "${HOST}/ginuerzh/gost/releases/download/v2.11.5/gost-linux-amd64-2.11.5.gz" -O /tmp/gost.gz
+        gunzip -f /tmp/gost.gz
+        sudo mv -f /tmp/gost /usr/local/bin/gost
+        sudo chmod +x /usr/local/bin/gost
+    fi
+else
+    echo "✔️  Утилиты tun2socks и gost уже установлены, пропускаем загрузку."
 fi
 
-if ! /usr/local/bin/gost --version >/dev/null 2>&1; then
-    echo "📥 Скачиваем gost..."
-    wget -q "${HOST}/ginuerzh/gost/releases/download/v2.11.5/gost-linux-amd64-2.11.5.gz" -O /tmp/gost.gz
-    gunzip -f /tmp/gost.gz
-    sudo mv -f /tmp/gost /usr/local/bin/gost
-    sudo chmod +x /usr/local/bin/gost
-fi
-
-# 2. Создаем скрипт запуска с полными путями и DNS-мостом
+# 2. Создаем скрипт запуска (убрали лишний флаг -interface у tun2socks)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -64,7 +67,6 @@ NS="bunker"
 ip netns del \$NS 2>/dev/null
 ip link del veth-host 2>/dev/null
 pkill -f "gost -L socks5://10.200.1.1:1080" 2>/dev/null
-pkill -f "gost -L dns://10.200.1.1:53" 2>/dev/null
 
 # Запускаем SOCKS5 мост + DNS-сервер (TCP over HTTP proxy) на хосте
 /usr/local/bin/gost -L "socks5://10.200.1.1:1080" -L "dns://10.200.1.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
@@ -90,8 +92,8 @@ ip netns exec \$NS ip route add default dev tun0
 mkdir -p /etc/netns/\$NS
 echo "nameserver 10.200.1.1" > /etc/netns/\$NS/resolv.conf
 
-# Запускаем tun2socks с явным интерфейсом и логом
-ip netns exec \$NS /usr/local/bin/tun2socks -device tun0 -interface veth-bunker -proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
+# Запускаем tun2socks (без -interface)
+ip netns exec \$NS /usr/local/bin/tun2socks -device tun0 -proxy socks5://10.200.1.1:1080 >/var/log/bunker-tun.log 2>&1 &
 sleep 1
 EOF
 sudo chmod 700 /usr/local/bin/bunker-up.sh
