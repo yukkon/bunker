@@ -58,7 +58,7 @@ else
     echo "✔️  Утилиты tun2socks и gost уже установлены."
 fi
 
-# 2. Создаем скрипт запуска (добавляем SO_MARK=1 в gost через LD_PRELOAD, чтобы gost не зацикливался в tun0)
+# 2. Создаем скрипт запуска (разрешаем домен прокси ДО запуска tun0 + исключаем 127.0.0.1 и локалку из маршрута tun0)
 sudo tee /usr/local/bin/bunker-up.sh > /dev/null << EOF
 #!/bin/bash
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -78,6 +78,12 @@ iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -j MASQUERADE 2>/dev/null || ipt
 iptables -I FORWARD 1 -i veth-host -j ACCEPT 2>/dev/null
 iptables -I FORWARD 1 -o veth-host -j ACCEPT 2>/dev/null
 
+# Разрешаем адрес прокси на хосте (пока DNS работает напрямую)
+RESOLVED_PROXY_IP=\$(getent ahostsv4 "${PROXY_IP}" | awk '{print \$1; exit}')
+if [ -z "\$RESOLVED_PROXY_IP" ]; then
+    RESOLVED_PROXY_IP="${PROXY_IP}"
+fi
+
 # Создаем сетевое пространство и виртуальный кабель
 ip netns add \$NS
 ip netns exec \$NS ip link set lo up
@@ -96,15 +102,20 @@ ip netns exec \$NS ip tuntap add mode tun dev tun0
 ip netns exec \$NS ip addr add 198.18.0.1/15 dev tun0
 ip netns exec \$NS ip link set dev tun0 up
 
-# Policy Routing:
-# 1. Пакеты с меткой fwmark 1 (исходящие соединения самого gost к внешнему прокси) уходят в veth-bunker
-# 2. Все остальные пакеты (приложений) заворачиваются в tun0
-ip netns exec \$NS ip rule add fwmark 1 table 100
-ip netns exec \$NS ip route add default via 10.200.1.1 dev veth-bunker table 100
+# Прямой маршрут ТОЛЬКО к IP вашего прокси-сервера через veth-bunker
+ip netns exec \$NS ip route add "\$RESOLVED_PROXY_IP"/32 via 10.200.1.1 dev veth-bunker
+
+# Весь остальной трафик (включая 8.8.8.8 и 1.1.1.1) идет строго в tun0
 ip netns exec \$NS ip route add default dev tun0
 
-# Запускаем gost с меткой сокета ?so_mark=1 на исходящей цепочке (-F)
-ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -L "dns://127.0.0.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "${PROXY_URL}?so_mark=1" >/var/log/bunker-gost.log 2>&1 &
+# Запускаем gost, подключая его сразу к разрешенному IP прокси (чтобы gost не делал DNS-запросов)
+if [ -n "${PROXY_USER}" ]; then
+    DIRECT_PROXY_URL="http://${PROXY_USER}:${PROXY_PASS}@\${RESOLVED_PROXY_IP}:${PROXY_PORT}"
+else
+    DIRECT_PROXY_URL="http://\${RESOLVED_PROXY_IP}:${PROXY_PORT}"
+fi
+
+ip netns exec \$NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -L "dns://127.0.0.1:53?mode=tcp&dns=8.8.8.8:53,1.1.1.1:53" -F "\${DIRECT_PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
 
 # Запускаем tun2socks
 ip netns exec \$NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
@@ -178,7 +189,9 @@ TEST_IP=$(sudo ip netns exec bunker curl -s --max-time 8 https://api.ipify.org)
 if [ -n "$TEST_IP" ]; then
     echo "✅ Успех! Бункер работает. Внешний IP внутри бункера: $TEST_IP"
 else
-    echo "⚠️  Связь не прошла. Логи:"
-    cat /var/log/bunker-gost.log 2>/dev/null | tail -n 5
-    cat /var/log/bunker-tun.log 2>/dev/null | tail -n 5
+    echo "⚠️  Связь не прошла. Тест прямого DNS и IP внутри бункера:"
+    echo "DNS 127.0.0.1:"
+    sudo ip netns exec bunker dig +short +time=3 api.ipify.org @127.0.0.1 2>&1
+    echo "HTTPS по прямому IP (1.1.1.1):"
+    sudo ip netns exec bunker curl -sI --max-time 5 https://1.1.1.1 | head -n 1
 fi
