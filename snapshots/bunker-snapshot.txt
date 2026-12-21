@@ -1,0 +1,143 @@
+================ /usr/local/bin/bunker-up.sh ================
+================ /usr/local/bin/bunker-run ================
+#!/bin/bash
+if [ $# -eq 0 ]; then
+  echo "Использование: bunker-run <команда и аргументы>"
+  exit 1
+fi
+
+# Поднимаем бункер автоматически, если он ещё не запущен
+ip netns list | grep -q "^bunker" || sudo /usr/local/bin/bunker-up.sh
+
+# Запускаем целевую программу внутри пространства bunker от имени текущего пользователя
+exec sudo ip netns exec bunker sudo -u "$USER" \
+  DISPLAY="$DISPLAY" \
+  XAUTHORITY="$XAUTHORITY" \
+  WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+  XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+  PATH="/usr/local/bunker-bin:$HOME/.local/share/mise/shims:$PATH" \
+  BROWSER="/usr/local/bin/bunker-browser" \
+  "$@"
+================ /usr/local/bin/in-bunker ================
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! ip netns list | grep -q "^bunker"; then
+  sudo /usr/local/bin/bunker-up.sh
+fi
+
+TARGET_USER="${SUDO_USER:-$USER}"
+TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+BUNKER_PROFILES="${TARGET_HOME}/.bunker-profiles"
+
+mkdir -p \
+  "${BUNKER_PROFILES}/vscode" \
+  "${BUNKER_PROFILES}/chrome" \
+  "${BUNKER_PROFILES}/secrets/data" \
+  "${BUNKER_PROFILES}/secrets/config"
+
+exec sudo ip netns exec bunker sudo -u "$TARGET_USER" \
+  /usr/bin/env \
+    HOME="$TARGET_HOME" \
+    USER="$TARGET_USER" \
+    PATH="/usr/local/bunker-bin:${TARGET_HOME}/.local/share/mise/shims:${PATH}" \
+    BROWSER="/usr/local/bin/bunker-browser" \
+    XDG_DATA_HOME="${BUNKER_PROFILES}/secrets/data" \
+    XDG_CONFIG_HOME="${BUNKER_PROFILES}/secrets/config" \
+    MISE_DATA_DIR="${TARGET_HOME}/.local/share/mise" \
+    MISE_CONFIG_DIR="${TARGET_HOME}/.config/mise" \
+    MISE_CACHE_DIR="${TARGET_HOME}/.cache/mise" \
+    GEM_HOME="${TARGET_HOME}/.local/share/gem/ruby/3.4.0" \
+    GEM_PATH="${TARGET_HOME}/.local/share/gem/ruby/3.4.0:${TARGET_HOME}/.local/share/mise/installs/ruby/3.4.8/lib/ruby/gems/3.4.0" \
+    GNOME_KEYRING_CONTROL="" \
+    SSH_AUTH_SOCK="" \
+    DBUS_SESSION_BUS_ADDRESS="" \
+    DISPLAY="${DISPLAY:-:0}" \
+    WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$TARGET_USER")}" \
+    "$@"
+================ /usr/local/bin/check-bunker ================
+#!/usr/bin/env bash
+echo "=== 🛡️ ПРОВЕРКА ИЗОЛИРОВАННОГО БУНКЕРА ==="
+
+CURRENT_NS=$(ip netns identify 2>/dev/null || true)
+
+if [[ "$CURRENT_NS" == "bunker" ]]; then
+  RUN_IN_NS=""
+  echo "✅ Запущено непосредственно внутри пространства имён bunker"
+else
+  if ! ip netns list | grep -q "^bunker"; then
+    echo "❌ Пространство имён bunker не запущено"
+    exit 1
+  fi
+  RUN_IN_NS="sudo ip netns exec bunker"
+  echo "✅ Пространство имён bunker активно (проверка с хоста)"
+fi
+
+IFACES=$($RUN_IN_NS ip -o link show | awk -F": " '{print $2}' | cut -d"@" -f1 | tr "\n" " ")
+echo "✅ Интерфейсы внутри: ${IFACES}"
+
+if $RUN_IN_NS ip -6 addr show | grep -q "inet6"; then
+  echo "⚠️ IPv6 активен внутри бункера"
+else
+  echo "✅ IPv6 полностью отключён"
+fi
+
+if $RUN_IN_NS grep -q "use-vc" /etc/resolv.conf 2>/dev/null; then
+  echo "✅ TCP-DNS (options use-vc) активен"
+else
+  echo "⚠️ В /etc/netns/bunker/resolv.conf отсутствует options use-vc"
+fi
+
+EXT_IP=$($RUN_IN_NS curl -s -m 6 https://ipify.org || true)
+if [[ -n "$EXT_IP" ]]; then
+  echo "✅ Внешний IP бункера: ${EXT_IP}"
+else
+  echo "❌ Не удалось получить внешний IP через curl"
+fi
+
+if [[ "$CURRENT_NS" == "bunker" ]]; then
+  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]]; then
+    echo "✅ Изоляция ключей и профилей (~/.bunker-profiles) активна"
+  else
+    echo "⚠️ Окружение не изолировано от системного keyring (проверьте in-bunker)"
+  fi
+fi
+
+for PORT in 5433 6380 1026 1081; do
+  if $RUN_IN_NS bash -c "echo >/dev/tcp/10.200.1.1/${PORT}" 2>/dev/null; then
+    echo "✅ Локальный мост порта ${PORT} (Docker) доступен и слушает"
+  else
+    echo "ℹ️ Локальный мост порта ${PORT} (Docker) готов (контейнер на хосте не запущен)"
+  fi
+done
+================ /usr/local/bin/bunker-browser ================
+#!/bin/bash
+unset DBUS_SESSION_BUS_ADDRESS
+exec google-chrome --user-data-dir="/home/alex/.chrome-bunker" --load-extension=/home/alex/.chrome-bunker-theme --no-first-run "$@" >/dev/null 2>&1 &
+================ /usr/local/bunker-bin/xdg-open ================
+#!/bin/bash
+unset DBUS_SESSION_BUS_ADDRESS
+exec google-chrome --user-data-dir="/home/alex/.chrome-bunker" --load-extension=/home/alex/.chrome-bunker-theme --no-first-run "$@" >/dev/null 2>&1 &
+================ /etc/sudoers.d/bunker ================
+================ /etc/sudoers.d/bunker-nopasswd ================
+================ /usr/share/applications/chrome-bunker.desktop ================
+[Desktop Entry]
+Name=Chrome (Bunker)
+Comment=Isolated Google Chrome inside Bunker VPN
+Exec=/usr/local/bin/in-bunker /usr/bin/google-chrome --user-data-dir=/home/alex/.bunker-profiles/chrome --password-store="basic" --load-extension=/home/alex/.bunker-profiles/chrome-theme --no-first-run %U
+Icon=/usr/local/share/icons/bunker/chrome-bunker-final.png
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+StartupNotify=true
+================ /usr/share/applications/code-bunker.desktop ================
+[Desktop Entry]
+Name=VS Code (Bunker)
+Comment=Isolated VS Code inside Bunker VPN
+Exec=/usr/local/bin/in-bunker /usr/bin/code --no-sandbox --user-data-dir=/home/alex/.bunker-profiles/vscode --password-store="basic" %F
+Icon=/usr/local/share/icons/bunker/vscode-bunker-final.png
+Terminal=false
+Type=Application
+Categories=Development;IDE;
+StartupNotify=true

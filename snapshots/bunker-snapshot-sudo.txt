@@ -1,0 +1,95 @@
+================ /usr/local/bin/bunker-up.sh ================
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NS="bunker"
+
+ip netns del $NS 2>/dev/null
+ip link del veth-host 2>/dev/null
+pkill -f "gost -L" 2>/dev/null
+
+# Включаем форвардинг и NAT на хосте + разрешаем транзит в UFW
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+if command -v ufw >/dev/null 2>&1; then
+    ufw route allow in on veth-host >/dev/null 2>&1
+    ufw route allow out on veth-host >/dev/null 2>&1
+fi
+iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -j MASQUERADE
+iptables -I FORWARD 1 -i veth-host -j ACCEPT 2>/dev/null
+iptables -I FORWARD 1 -o veth-host -j ACCEPT 2>/dev/null
+
+# Разрешаем адрес прокси на хосте
+RESOLVED_PROXY_IP=$(getent ahostsv4 "PROXY_HOST" | awk '{print $1; exit}')
+if [ -z "$RESOLVED_PROXY_IP" ]; then
+    RESOLVED_PROXY_IP="PROXY_HOST"
+fi
+
+# Создаем сетевое пространство и виртуальный кабель
+ip netns add $NS
+ip netns exec $NS ip link set lo up
+ip netns exec $NS sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1
+ip netns exec $NS sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1
+
+ip link add veth-host type veth peer name veth-bunker
+ip link set veth-bunker netns $NS
+
+ip addr add 10.200.1.1/24 dev veth-host
+ip link set veth-host up
+
+ip netns exec $NS ip addr add 10.200.1.2/24 dev veth-bunker
+ip netns exec $NS ip link set veth-bunker up
+
+# Поднимаем TUN-интерфейс внутри бункера
+ip netns exec $NS ip tuntap add mode tun dev tun0
+ip netns exec $NS ip addr add 198.18.0.1/15 dev tun0
+ip netns exec $NS ip link set dev tun0 up
+
+# Прямой маршрут ТОЛЬКО к IP вашего прокси-сервера через veth-bunker
+ip netns exec $NS ip route add "$RESOLVED_PROXY_IP"/32 via 10.200.1.1 dev veth-bunker
+
+# Весь остальной трафик идет строго в tun0
+ip netns exec $NS ip route add default dev tun0
+
+if [ -n "PROXY_USER" ]; then
+    DIRECT_PROXY_URL="http://PROXY_USER:PROXY_PASS@${RESOLVED_PROXY_IP}:13323"
+else
+    DIRECT_PROXY_URL="http://${RESOLVED_PROXY_IP}:13323"
+fi
+
+# 1. Запускаем SOCKS5-мост
+ip netns exec $NS /usr/local/bin/gost -L "socks5://127.0.0.1:1080" -F "${DIRECT_PROXY_URL}" >/var/log/bunker-gost.log 2>&1 &
+
+# 2. Запускаем простой TCP-проброс порта 53 на 8.8.8.8:53 через SOCKS5
+
+
+
+/usr/local/bin/gost -L "tcp://10.200.1.1:6379/127.0.0.1:6379" >/dev/null 2>&1 &
+ip netns exec $NS /usr/local/bin/gost -L "tcp://127.0.0.1:6379/10.200.1.1:6379" >/dev/null 2>&1 &
+
+
+
+# Проброс локального Docker PostgreSQL (5433) и Redis (6380)
+
+# Полноценный UDP+TCP DNS для Node.js / Shopify CLI
+ip netns exec $NS /usr/local/bin/dnsproxy -l 127.0.0.1 -p 53 -u tcp://8.8.8.8:53 -u tcp://1.1.1.1:53 >/dev/null 2>&1 &
+
+# Мосты к Docker-сервисам хоста
+for PORT in 5433 6380 1026 1081; do
+  /usr/local/bin/gost -L "tcp://10.200.1.1:${PORT}/127.0.0.1:${PORT}" >/dev/null 2>&1 &
+  ip netns exec $NS /usr/local/bin/gost -L "tcp://127.0.0.1:${PORT}/10.200.1.1:${PORT}" >/dev/null 2>&1 &
+done
+
+# 3. Запускаем tun2socks
+ip netns exec $NS /usr/local/bin/tun2socks --device tun0 --proxy socks5://127.0.0.1:1080 >/var/log/bunker-tun.log 2>&1 &
+
+# Настраиваем DNS внутри бункера с принудительным использованием TCP (use-vc)
+mkdir -p /etc/netns/$NS
+cat << DNS_EOF > /etc/netns/$NS/resolv.conf
+nameserver 127.0.0.1
+options use-vc
+DNS_EOF
+
+sleep 1
+================ /etc/sudoers.d/bunker ================
+alex ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/sbin/ip netns exec bunker *, /sbin/ip netns exec bunker *
+================ /etc/sudoers.d/bunker-nopasswd ================
+alex ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/bin/ip netns exec bunker *
