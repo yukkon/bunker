@@ -38,3 +38,21 @@
 - **v35/v36** — изоляция Claude
 - **v41** — возврат к HTTP-прокси + rubyLSP-интеграция
 - **v42** — возврат к проверенной gost-схеме мостов портов
+
+## Ветка `install-bunker-tailscale.sh`
+
+Альтернативный установщик: вместо HTTP-прокси трафик бункера идёт через
+Tailscale exit node (свой `tailscaled` внутри netns). Коммиты `tailscale-vN`,
+файл в HEAD = последняя версия (v10). v1 — базовая версия из файла
+`install-bunker-tailscale.sh` без номера; версий v5, v8 не существовало.
+
+| Версия | Главные изменения |
+|---|---|
+| tailscale-v1 | Базовая версия: tailscaled внутри ns, exit node, IPv6 off, DNAT-мосты портов, красная тема/иконки, `xdg-open`, `bunker-run` |
+| tailscale-v2 | Ранний вариант: запрос IP exit node и timezone, gost для портов |
+| tailscale-v3 | Крупная переработка: запуск через sudo, интерактивные промпты, изолированный профиль VS Code |
+| tailscale-v4 | + `dbus-x11`, изоляция keyring на уровне папки |
+| tailscale-v6 | Переписывание: **выделенный `tailscaled` внутри netns bunker**, iptables DNAT-мосты портов Docker, sudoers `bunker-nopasswd`, exit node на Raspberry Pi 5 |
+| tailscale-v7 | Универсальный `check-bunker` (работает и внутри ns, и с хоста) |
+| tailscale-v9 | Крупная переработка: блок настроек `EXIT_NODE_NAME`/`TAILSCALE_AUTHKEY` вверху файла, автологин tailscaled без браузера |
+| tailscale-v10 | Убран перенос `~/.claude`, изоляция профилей и keyring через `~/.bunker-profiles`, правки сообщений |

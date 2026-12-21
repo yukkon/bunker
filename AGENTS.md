@@ -9,6 +9,10 @@
   `/usr/local/bunker-bin/xdg-open`, `/etc/bunker/proxy.conf`, `/etc/sudoers.d/bunker-nopasswd`,
   `.desktop`-ярлыки. Запуск: `bash install-bunker.sh` от обычного пользователя.
 - `check-bunker.sh`, `update-bunker-icons.sh` — вспомогательные скрипты (стоят в системе отдельно).
+- `install-bunker-tailscale.sh` — параллельная ветка установщика: бункер через
+  Tailscale exit node вместо HTTP-прокси. Версионируется так же
+  (коммиты `tailscale-vN`, HEAD = последняя версия).
+- `snapshots/` — слепки живой системы (`bunker-snapshot*.txt`), креды замаскированы.
 - `CHANGELOG.md` — что менялось в каждой версии и зачем.
 
 ## Версионирование
