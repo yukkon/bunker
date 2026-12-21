@@ -12,7 +12,7 @@ REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 BUNKER_PROFILES="${REAL_HOME}/.bunker-profiles"
 
-echo "=== 🛡️ УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА v9 (Tailscale Exit Node) ==="
+echo "=== 🛡️ УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА v10 (Tailscale Exit Node) ==="
 
 # 1. Установка необходимых пакетов и Tailscale
 sudo apt-get update -qq
@@ -31,12 +31,11 @@ TAILSCALE_AUTHKEY="${TAILSCALE_AUTHKEY}"
 EOF
 sudo chmod 600 /etc/bunker/tailscale.conf
 
-# 3. Создание структуры профилей и отвязка Claude от основного окружения
+# 3. Создание структуры профилей VS Code и Chrome (без переноса ~/.claude)
 mkdir -p \
   "${BUNKER_PROFILES}/vscode/User" \
   "${BUNKER_PROFILES}/chrome" \
   "${BUNKER_PROFILES}/chrome-theme" \
-  "${BUNKER_PROFILES}/claude" \
   "${BUNKER_PROFILES}/secrets/data" \
   "${BUNKER_PROFILES}/secrets/config"
 chmod 700 "${BUNKER_PROFILES}"
@@ -52,15 +51,6 @@ rm -rf \
   "${REAL_HOME}/.config/Code/User/globalStorage/state.vscdb"* \
   "${REAL_HOME}/.config/Code/Local Storage/"* \
   "${REAL_HOME}/.config/Code/Session Storage/"* 2>/dev/null || true
-
-if [ -d "${REAL_HOME}/.claude" ] && [ ! -L "${REAL_HOME}/.claude" ]; then
-  cp -a "${REAL_HOME}/.claude/." "${BUNKER_PROFILES}/claude/"
-  rm -rf "${REAL_HOME}/.claude"
-fi
-if [ -f "${REAL_HOME}/.claude.json" ] && [ ! -L "${REAL_HOME}/.claude.json" ]; then
-  cp -a "${REAL_HOME}/.claude.json" "${BUNKER_PROFILES}/claude/.claude.json"
-  rm -f "${REAL_HOME}/.claude.json"
-fi
 
 mkdir -p "${REAL_HOME}/.local/share/gem"
 rm -rf "${BUNKER_PROFILES}/secrets/data/gem"
@@ -118,7 +108,6 @@ for PORT in 5433 6380 1026 1081; do
     iptables -t nat -A PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}"
 done
 
-# Запуск изолированного tailscaled внутри bunker
 nohup ip netns exec bunker tailscaled \
   --state=/var/lib/tailscale-bunker/tailscaled.state \
   --socket=/run/tailscale-bunker/tailscaled.sock \
@@ -188,7 +177,6 @@ BUNKER_PROFILES="${TARGET_HOME}/.bunker-profiles"
 mkdir -p \
   "${BUNKER_PROFILES}/vscode" \
   "${BUNKER_PROFILES}/chrome" \
-  "${BUNKER_PROFILES}/claude" \
   "${BUNKER_PROFILES}/secrets/data" \
   "${BUNKER_PROFILES}/secrets/config"
 
@@ -200,7 +188,6 @@ exec sudo ip netns exec bunker sudo -u "$TARGET_USER" \
     BROWSER="/usr/local/bin/bunker-browser" \
     XDG_DATA_HOME="${BUNKER_PROFILES}/secrets/data" \
     XDG_CONFIG_HOME="${BUNKER_PROFILES}/secrets/config" \
-    CLAUDE_CONFIG_DIR="${BUNKER_PROFILES}/claude" \
     MISE_DATA_DIR="${TARGET_HOME}/.local/share/mise" \
     MISE_CONFIG_DIR="${TARGET_HOME}/.config/mise" \
     MISE_CACHE_DIR="${TARGET_HOME}/.cache/mise" \
@@ -250,10 +237,10 @@ else
 fi
 
 if [[ "$CURRENT_NS" == "bunker" ]]; then
-  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]] && [[ "${CLAUDE_CONFIG_DIR:-}" == *".bunker-profiles/claude"* ]]; then
-    echo "✅ Изоляция ключей, профилей и Claude (~/.bunker-profiles) активна"
+  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]]; then
+    echo "✅ Изоляция профилей и системного keyring (~/.bunker-profiles) активна"
   else
-    echo "⚠️ Окружение не полностью изолировано (проверьте in-bunker)"
+    echo "⚠️ Окружение не изолировано от системного keyring (проверьте in-bunker)"
   fi
 fi
 
@@ -404,5 +391,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now bunker.service
 
 echo ""
-echo "✅ Установка install-bunker-tailscale-v9.sh успешно завершена!"
+echo "✅ Установка install-bunker-tailscale-v10.sh успешно завершена!"
 check-bunker
