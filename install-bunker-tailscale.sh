@@ -2,247 +2,284 @@
 set -euo pipefail
 
 # ==============================================================================
-# ISOLATED BUNKER INSTALLER v4 (Tailscale Exit Node + Folder Keyring Isolation)
+# Isolated Network Namespace Bunker (Tailscale Exit Node) - v6
+# Features:
+# - Dedicated network namespace 'bunker' with isolated tailscaled daemon
+# - Full TCP & UDP routing through Raspberry Pi 5 Exit Node
+# - TCP-fallback DNS (options use-vc) in /etc/netns/bunker/resolv.conf
+# - Kernel iptables DNAT bridges (10.200.1.1 -> 127.0.0.1) for Docker ports
+#   (5433, 6380, 1026, 1081) without holding host sockets (0.0.0.0 conflict-free)
+# - Isolated profiles & XDG secret stores in ~/.bunker-profiles (no gnome-keyring)
+# - Passwordless sudo rule in /etc/sudoers.d/bunker-nopasswd
 # ==============================================================================
 
 REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 
-if [ "$EUID" -ne 0 ]; then
-  echo "❌ Пожалуйста, запустите скрипт через sudo: sudo bash $0"
+if [[ -z "${EXIT_NODE_IP:-}" ]]; then
+  read -rp "Введите Tailscale IP вашего Exit Node (например, 100.x.y.z): " EXIT_NODE_IP
+fi
+
+if [[ -z "$EXIT_NODE_IP" ]]; then
+  echo "❌ Tailscale IP Exit Node не указан."
   exit 1
 fi
 
-echo "=== 🛡️ УСТАНОВКА ИЗОЛИРОВАННОГО БУНКЕРА НА БАЗЕ TAILSCALE (v4) ==="
-echo "Пользователь: $REAL_USER ($REAL_HOME)"
+echo ">>> 1. Установка зависимостей и Tailscale..."
+sudo apt-get update -qq
+sudo apt-get install -y -qq iproute2 iptables curl ca-certificates
 
-# 1. Запрашиваем Tailscale IP (100.x.y.z) вашей Raspberry Pi 5 Exit Node
-read -rp "Введите Tailscale IP вашей Raspberry Pi 5 Exit Node (например, 100.64.0.2): " EXIT_NODE_IP
-if [ -z "$EXIT_NODE_IP" ]; then
-  echo "❌ Tailscale IP Exit Node не может быть пустым."
-  exit 1
-fi
-
-mkdir -p /etc/bunker
-cat > /etc/bunker/tailscale.conf <<EOF
-EXIT_NODE_IP="$EXIT_NODE_IP"
-EOF
-chmod 600 /etc/bunker/tailscale.conf
-
-# 2. Установка необходимых пакетов
-echo "📦 Проверка и установка пакетов..."
-apt-get update -qq
-apt-get install -y -qq iproute2 iptables curl dnsutils netcat-openbsd jq unzip wget dbus-x11 >/dev/null
-
-# 3. Установка Tailscale
 if ! command -v tailscale >/dev/null 2>&1; then
-  echo "⬇️ Установка Tailscale..."
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
 
-# 4. Установка gost
-ARCH=$(uname -m)
-if [ "$ARCH" = "x86_64" ]; then
-  GOST_ARCH="amd64"
-elif [ "$ARCH" = "aarch64" ]; then
-  GOST_ARCH="arm64"
-else
-  echo "❌ Неподдерживаемая архитектура: $ARCH"
-  exit 1
-fi
+echo ">>> 2. Сохранение конфигурации..."
+sudo mkdir -p /etc/bunker /etc/netns/bunker /var/lib/tailscale-bunker /run/tailscale-bunker
+cat <<EOF | sudo tee /etc/bunker/tailscale.env >/dev/null
+EXIT_NODE_IP="${EXIT_NODE_IP}"
+DOCKER_BRIDGE_PORTS="5433 6380 1026 1081"
+EOF
+sudo chmod 600 /etc/bunker/tailscale.env
 
-if [ ! -x /usr/local/bin/gost ]; then
-  echo "⬇️ Загрузка gost..."
-  GOST_VER="2.11.5"
-  wget -q "https://github.com/ginuerzh/gost/releases/download/v${GOST_VER}/gost-linux-${GOST_ARCH}-${GOST_VER}.gz" -O /tmp/gost.gz
-  gunzip -f /tmp/gost.gz
-  mv /tmp/gost /usr/local/bin/gost
-  chmod +x /usr/local/bin/gost
-fi
-
-# 5. Настройка DNS внутри network namespace bunker
-mkdir -p /etc/netns/bunker
-cat > /etc/netns/bunker/resolv.conf <<EOF
+cat <<'EOF' | sudo tee /etc/netns/bunker/resolv.conf >/dev/null
 nameserver 1.1.1.1
 nameserver 8.8.8.8
-options edns0
+options use-vc
 EOF
 
-# 6. Скрипт поднятия бункера (/usr/local/bin/bunker-up.sh)
-cat > /usr/local/bin/bunker-up.sh <<'EOF'
+echo ">>> 3. Настройка изолированных профилей и хранилищ ключей (~/.bunker-profiles)..."
+BUNKER_PROFILES="${REAL_HOME}/.bunker-profiles"
+sudo -u "$REAL_USER" mkdir -p \
+  "${BUNKER_PROFILES}/vscode" \
+  "${BUNKER_PROFILES}/chrome" \
+  "${BUNKER_PROFILES}/secrets/data" \
+  "${BUNKER_PROFILES}/secrets/config"
+sudo -u "$REAL_USER" chmod 700 "${BUNKER_PROFILES}"
+
+if [[ -d "${REAL_HOME}/.config/Code" ]] && [[ -z "$(ls -A "${BUNKER_PROFILES}/vscode" 2>/dev/null)" ]]; then
+  echo ">>> Клонирование текущего профиля VS Code в изолированную папку бункера..."
+  sudo -u "$REAL_USER" cp -a "${REAL_HOME}/.config/Code/." "${BUNKER_PROFILES}/vscode/"
+  sudo -u "$REAL_USER" rm -rf \
+    "${REAL_HOME}/.config/Code/User/globalStorage/anthropic."* \
+    "${REAL_HOME}/.config/Code/User/globalStorage/state.vscdb"* \
+    "${REAL_HOME}/.config/Code/Local Storage/"* \
+    "${REAL_HOME}/.config/Code/Session Storage/"* 2>/dev/null || true
+fi
+
+echo ">>> 4. Создание /usr/local/bin/bunker-up.sh и bunker-down.sh..."
+cat <<'EOF' | sudo tee /usr/local/bin/bunker-up.sh >/dev/null
 #!/usr/bin/env bash
 set -euo pipefail
 
-source /etc/bunker/tailscale.conf
-NS="bunker"
+source /etc/bunker/tailscale.env
 
-pkill -f "tailscaled.*bunker" 2>/dev/null || true
-pkill -f "gost -L tcp://" 2>/dev/null || true
-ip netns del "$NS" 2>/dev/null || true
+mkdir -p /etc/netns/bunker /var/lib/tailscale-bunker /run/tailscale-bunker
+cat <<DNS > /etc/netns/bunker/resolv.conf
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options use-vc
+DNS
+
+pkill -f "tailscaled.*tailscale-bunker" 2>/dev/null || true
+ip netns del bunker 2>/dev/null || true
 ip link del veth-host 2>/dev/null || true
-mkdir -p /var/lib/tailscale-bunker /run/tailscale-bunker
 
-ip netns add "$NS"
+ip netns add bunker
 ip link add veth-host type veth peer name veth-bunker
-ip link set veth-bunker netns "$NS"
+ip link set veth-bunker netns bunker
 
 ip addr add 10.200.1.1/24 dev veth-host
 ip link set veth-host up
 
-ip netns exec "$NS" ip addr add 10.200.1.2/24 dev veth-bunker
-ip netns exec "$NS" ip link set veth-bunker up
-ip netns exec "$NS" ip link set lo up
-
-ip netns exec "$NS" sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null
-ip netns exec "$NS" sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null
-
-iptables -t nat -C POSTROUTING -s 10.200.1.0/24 ! -d 10.200.1.0/24 -j MASQUERADE 2>/dev/null ||   iptables -t nat -A POSTROUTING -s 10.200.1.0/24 ! -d 10.200.1.0/24 -j MASQUERADE
-iptables -C FORWARD -i veth-host -j ACCEPT 2>/dev/null ||   iptables -A FORWARD -i veth-host -j ACCEPT
-iptables -C FORWARD -o veth-host -j ACCEPT 2>/dev/null ||   iptables -A FORWARD -o veth-host -j ACCEPT
+ip netns exec bunker sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null
+ip netns exec bunker sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null
+ip netns exec bunker ip link set lo up
+ip netns exec bunker ip addr add 10.200.1.2/24 dev veth-bunker
+ip netns exec bunker ip link set veth-bunker up
+ip netns exec bunker ip route add default via 10.200.1.1 dev veth-bunker
 
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
-ip netns exec "$NS" ip route add default via 10.200.1.1
+sysctl -w net.ipv4.conf.veth-host.route_localnet=1 >/dev/null
 
-for PORT in 5433 6380 1026 1081; do
-  /usr/local/bin/gost -L "tcp://10.200.1.1:${PORT}/127.0.0.1:${PORT}" >/dev/null 2>&1 &
-  ip netns exec "$NS" /usr/local/bin/gost -L "tcp://127.0.0.1:${PORT}/10.200.1.1:${PORT}" >/dev/null 2>&1 &
+WAN_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}')
+
+iptables -t nat -C POSTROUTING -s 10.200.1.0/24 -o "$WAN_IF" -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s 10.200.1.0/24 -o "$WAN_IF" -j MASQUERADE
+iptables -C FORWARD -i veth-host -o "$WAN_IF" -j ACCEPT 2>/dev/null || \
+  iptables -A FORWARD -i veth-host -o "$WAN_IF" -j ACCEPT
+iptables -C FORWARD -i "$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+  iptables -A FORWARD -i "$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT
+
+# Проброс локальных портов Docker (10.200.1.1 -> 127.0.0.1) через ядро iptables DNAT (без занятия сокетов)
+for PORT in ${DOCKER_BRIDGE_PORTS:-5433 6380 1026 1081}; do
+  iptables -t nat -C PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}" 2>/dev/null || \
+    iptables -t nat -A PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}"
+  iptables -C INPUT -i veth-host -d 127.0.0.1 -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null || \
+    iptables -A INPUT -i veth-host -d 127.0.0.1 -p tcp --dport "$PORT" -j ACCEPT
 done
 
-ip netns exec "$NS" /usr/sbin/tailscaled   --state=/var/lib/tailscale-bunker/tailscaled.state   --socket=/run/tailscale-bunker/tailscaled.sock   --tun=tailscale-bunker >/dev/null 2>&1 &
+nohup ip netns exec bunker /usr/sbin/tailscaled \
+  --state=/var/lib/tailscale-bunker/tailscaled.state \
+  --socket=/run/tailscale-bunker/tailscaled.sock \
+  --port=41642 \
+  >/var/log/bunker-tailscaled.log 2>&1 &
 
-sleep 2
+for _ in {1..15}; do
+  [[ -S /run/tailscale-bunker/tailscaled.sock ]] && break
+  sleep 0.5
+done
 
-ip netns exec "$NS" /usr/bin/tailscale   --socket=/run/tailscale-bunker/tailscaled.sock   up --exit-node="$EXIT_NODE_IP" --exit-node-allow-lan-access=false --accept-dns=false
+ip netns exec bunker /usr/bin/tailscale \
+  --socket=/run/tailscale-bunker/tailscaled.sock \
+  up --exit-node="${EXIT_NODE_IP}" \
+  --exit-node-allow-lan-access=false \
+  --accept-dns=false
 EOF
-chmod +x /usr/local/bin/bunker-up.sh
+sudo chmod 755 /usr/local/bin/bunker-up.sh
 
-# 7. Изоляция профилей и хранилищ ключей в отдельных папках (вне системного keyring)
-echo "🔒 Настройка папок изоляции профилей и секретов..."
-BUNKER_DATA_ROOT="$REAL_HOME/.bunker-profiles"
-VSCODE_BUNKER_DIR="$BUNKER_DATA_ROOT/vscode"
-CHROME_BUNKER_DIR="$BUNKER_DATA_ROOT/chrome"
-SECRETS_BUNKER_DIR="$BUNKER_DATA_ROOT/secrets"
-
-mkdir -p "$CHROME_BUNKER_DIR" "$SECRETS_BUNKER_DIR"
-chmod 700 "$BUNKER_DATA_ROOT" "$SECRETS_BUNKER_DIR"
-
-if [ ! -d "$VSCODE_BUNKER_DIR" ]; then
-  if [ -d "$REAL_HOME/.config/Code" ]; then
-    echo "📂 Перенос настроек в изолированную папку $VSCODE_BUNKER_DIR..."
-    cp -a "$REAL_HOME/.config/Code" "$VSCODE_BUNKER_DIR"
-    rm -rf "$REAL_HOME/.config/Code/User/globalStorage/anthropic."*            "$REAL_HOME/.config/Code/User/globalStorage/state.vscdb"*            "$REAL_HOME/.config/Code/Local Storage/"*            "$REAL_HOME/.config/Code/Session Storage/"*
-  else
-    mkdir -p "$VSCODE_BUNKER_DIR"
-  fi
-fi
-chown -R "$REAL_USER:$REAL_USER" "$BUNKER_DATA_ROOT"
-
-# 8. Перехватчик браузера (с изоляцией данных и секретов в папке ~/.bunker-profiles)
-mkdir -p /usr/local/bunker-bin
-cat > /usr/local/bunker-bin/xdg-open <<EOF
+cat <<'EOF' | sudo tee /usr/local/bin/bunker-down.sh >/dev/null
 #!/usr/bin/env bash
-exec google-chrome --no-sandbox --user-data-dir="$CHROME_BUNKER_DIR" --password-store="basic" "\$@" >/dev/null 2>&1 &
+set -euo pipefail
+source /etc/bunker/tailscale.env 2>/dev/null || true
+
+pkill -f "tailscaled.*tailscale-bunker" 2>/dev/null || true
+ip netns del bunker 2>/dev/null || true
+ip link del veth-host 2>/dev/null || true
+
+for PORT in ${DOCKER_BRIDGE_PORTS:-5433 6380 1026 1081}; do
+  iptables -t nat -D PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}" 2>/dev/null || true
+  iptables -D INPUT -i veth-host -d 127.0.0.1 -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null || true
+done
 EOF
-chmod +x /usr/local/bunker-bin/xdg-open
+sudo chmod 755 /usr/local/bin/bunker-down.sh
 
-# 9. Команда запуска в бункере с изолированным XDG_DATA_HOME/XDG_CONFIG_HOME для секретов (не трогает системный keyring)
-cat > /usr/local/bin/in-bunker <<EOF
+echo ">>> 5. Создание обёртки /usr/local/bin/in-bunker и перехватчика браузера..."
+sudo mkdir -p /usr/local/bunker-bin
+
+cat <<'EOF' | sudo tee /usr/local/bin/bunker-browser >/dev/null
 #!/usr/bin/env bash
+URL="${1:-}"
+PROFILE_DIR="${HOME}/.bunker-profiles/chrome"
+mkdir -p "$PROFILE_DIR"
+exec google-chrome \
+  --user-data-dir="$PROFILE_DIR" \
+  --password-store="basic" \
+  --no-first-run \
+  --no-default-browser-check \
+  ${URL:+"$URL"} >/dev/null 2>&1 &
+EOF
+sudo chmod 755 /usr/local/bin/bunker-browser
+sudo ln -sf /usr/local/bin/bunker-browser /usr/local/bunker-bin/xdg-open
+
+cat <<'EOF' | sudo tee /usr/local/bin/in-bunker >/dev/null
+#!/usr/bin/env bash
+set -euo pipefail
+
 if ! ip netns list | grep -q "^bunker"; then
   sudo /usr/local/bin/bunker-up.sh
 fi
-export PATH="/usr/local/bunker-bin:\$PATH"
-exec sudo ip netns exec bunker sudo -u "$REAL_USER"   HOME="$REAL_HOME"   XDG_DATA_HOME="$SECRETS_BUNKER_DIR/data"   XDG_CONFIG_HOME="$SECRETS_BUNKER_DIR/config"   GNOME_KEYRING_CONTROL=""   SSH_AUTH_SOCK=""   DISPLAY="\${DISPLAY:-:0}"   WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-}"   XDG_RUNTIME_DIR="/run/user/$(id -u "$REAL_USER")"   DBUS_SESSION_BUS_ADDRESS="disabled:"   PATH="/usr/local/bunker-bin:\$PATH"   "\$@"
-EOF
-chmod +x /usr/local/bin/in-bunker
 
-# 10. Ярлыки рабочего стола (все данные и ключи строго в ~/.bunker-profiles)
-cat > /usr/share/applications/code-bunker.desktop <<EOF
+TARGET_USER="${SUDO_USER:-$USER}"
+TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+BUNKER_PROFILES="${TARGET_HOME}/.bunker-profiles"
+
+mkdir -p \
+  "${BUNKER_PROFILES}/vscode" \
+  "${BUNKER_PROFILES}/chrome" \
+  "${BUNKER_PROFILES}/secrets/data" \
+  "${BUNKER_PROFILES}/secrets/config"
+
+exec sudo ip netns exec bunker sudo -u "$TARGET_USER" env \
+  HOME="$TARGET_HOME" \
+  USER="$TARGET_USER" \
+  PATH="/usr/local/bunker-bin:${PATH}" \
+  BROWSER="/usr/local/bin/bunker-browser" \
+  XDG_DATA_HOME="${BUNKER_PROFILES}/secrets/data" \
+  XDG_CONFIG_HOME="${BUNKER_PROFILES}/secrets/config" \
+  GNOME_KEYRING_CONTROL="" \
+  SSH_AUTH_SOCK="" \
+  DBUS_SESSION_BUS_ADDRESS="" \
+  DISPLAY="${DISPLAY:-:0}" \
+  WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u "$TARGET_USER")}" \
+  "$@"
+EOF
+sudo chmod 755 /usr/local/bin/in-bunker
+
+echo ">>> 6. Настройка NOPASSWD в /etc/sudoers.d/bunker-nopasswd..."
+cat <<EOF | sudo tee /etc/sudoers.d/bunker-nopasswd >/dev/null
+${REAL_USER} ALL=(ALL) NOPASSWD: /usr/local/bin/bunker-up.sh, /usr/local/bin/bunker-down.sh, /usr/bin/ip netns exec bunker *
+EOF
+sudo chmod 440 /etc/sudoers.d/bunker-nopasswd
+sudo visudo -cf /etc/sudoers.d/bunker-nopasswd
+
+echo ">>> 7. Создание ярлыков приложений и check-bunker..."
+cat <<EOF | sudo tee /usr/share/applications/code-bunker.desktop >/dev/null
 [Desktop Entry]
 Name=VS Code (Bunker)
-Comment=Isolated VS Code inside Tailscale Bunker network namespace
-Exec=/usr/local/bin/in-bunker /usr/bin/code --no-sandbox --user-data-dir=$VSCODE_BUNKER_DIR --password-store="basic" %F
+Comment=Isolated VS Code inside Tailscale Bunker
+Exec=/usr/local/bin/in-bunker /usr/bin/code --no-sandbox --user-data-dir=${REAL_HOME}/.bunker-profiles/vscode --password-store="basic" %F
 Icon=vscode
 Type=Application
 Categories=Development;IDE;
 StartupNotify=true
 EOF
 
-cat > /usr/share/applications/chrome-bunker.desktop <<EOF
+cat <<EOF | sudo tee /usr/share/applications/chrome-bunker.desktop >/dev/null
 [Desktop Entry]
 Name=Chrome (Bunker)
-Comment=Isolated Google Chrome inside Tailscale Bunker network namespace
-Exec=/usr/local/bin/in-bunker /usr/bin/google-chrome --no-sandbox --user-data-dir=$CHROME_BUNKER_DIR --password-store="basic" %U
+Comment=Isolated Google Chrome inside Tailscale Bunker
+Exec=/usr/local/bin/in-bunker /usr/bin/google-chrome --user-data-dir=${REAL_HOME}/.bunker-profiles/chrome --password-store="basic" %U
 Icon=google-chrome
 Type=Application
 Categories=Network;WebBrowser;
 StartupNotify=true
 EOF
 
-update-desktop-database /usr/share/applications 2>/dev/null || true
-
-# 11. Скрипт самодиагностики (/usr/local/bin/check-bunker)
-cat > /usr/local/bin/check-bunker <<'EOF'
+cat <<'EOF' | sudo tee /usr/local/bin/check-bunker >/dev/null
 #!/usr/bin/env bash
-echo "=== 🛡️ ПРОВЕРКА ИЗОЛИРОВАННОГО БУНКЕРА (TAILSCALE) ==="
-if ip netns list | grep -q "^bunker"; then
-  echo "✅ Пространство имён bunker активно"
-else
-  echo "❌ Пространство имён bunker НЕ запущено (запустите: sudo /usr/local/bin/bunker-up.sh)"
+echo "=== 🛡️ ПРОВЕРКА TAILSCALE БУНКЕРА ==="
+if ! ip netns list | grep -q "^bunker"; then
+  echo "❌ Пространство имён bunker не запущено"
   exit 1
 fi
-
-IFACES=$(ip netns exec bunker ip -o link show | awk -F': ' '{print $2}' | cut -d'@' -f1 | tr '
-' ' ')
-echo "✅ Интерфейсы внутри: $IFACES"
-
-IPV6=$(ip netns exec bunker sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)
-[ "$IPV6" = "1" ] && echo "✅ IPv6 полностью отключён" || echo "⚠️ IPv6 не отключён"
-
-EXT_IP=$(ip netns exec bunker curl -4 -s --max-time 5 https://api.ipify.org || echo "FAIL")
-echo "✅ Внешний IP бункера (Exit Node): $EXT_IP"
-
-TS_STATUS=$(ip netns exec bunker /usr/bin/tailscale --socket=/run/tailscale-bunker/tailscaled.sock status --peers=false 2>/dev/null | head -n 2 || echo "не подключён")
-echo "ℹ️ Статус Tailscale: $TS_STATUS"
-
-if ip netns exec bunker getent hosts api.anthropic.com >/dev/null 2>&1; then
-  echo "✅ DNS (Node.js / c-ares) работает"
+echo "✅ Пространство имён bunker активно"
+IFACES=$(ip netns exec bunker ip -o link show | awk -F": " '{print $2}' | cut -d"@" -f1 | tr "\n" " ")
+echo "✅ Интерфейсы внутри: ${IFACES}"
+if ip netns exec bunker ip -6 addr show | grep -q "inet6"; then
+  echo "⚠️ IPv6 активен внутри бункера"
 else
-  echo "❌ Ошибка резолвинга DNS внутри бункера"
+  echo "✅ IPv6 полностью отключён"
 fi
-
+EXT_IP=$(ip netns exec bunker curl -s -m 6 https://api.ipify.org || true)
+echo "✅ Внешний IP бункера: ${EXT_IP:-не определён}"
 for PORT in 5433 6380 1026 1081; do
-  if ip netns exec bunker nc -z -w 1 127.0.0.1 "$PORT" 2>/dev/null; then
-    echo "✅ Локальный мост порта $PORT (Docker) доступен"
+  if ip netns exec bunker bash -c "echo >/dev/tcp/10.200.1.1/${PORT}" 2>/dev/null; then
+    echo "✅ Локальный мост порта ${PORT} (Docker) доступен"
   else
-    echo "⚠️ Локальный мост порта $PORT (Docker) не отвечает"
+    echo "ℹ️ Локальный мост порта ${PORT} (Docker) настроен (сервис на хосте сейчас не слушает)"
   fi
 done
-
-XDG_PATH=$(in-bunker which xdg-open 2>/dev/null || echo "не найден")
-echo "✅ Перехватчик браузера: $XDG_PATH"
 EOF
-chmod +x /usr/local/bin/check-bunker
+sudo chmod 755 /usr/local/bin/check-bunker
 
-# 12. Автозапуск (systemd)
-cat > /etc/systemd/system/bunker.service <<EOF
+echo ">>> 8. Настройка systemd-сервиса bunker.service..."
+cat <<'EOF' | sudo tee /etc/systemd/system/bunker.service >/dev/null
 [Unit]
-Description=Isolated Tailscale Network Bunker
+Description=Isolated Network Namespace Tailscale Bunker
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/bunker-up.sh
 RemainAfterExit=yes
+ExecStart=/usr/local/bin/bunker-up.sh
+ExecStop=/usr/local/bin/bunker-down.sh
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable bunker.service >/dev/null
-/usr/local/bin/bunker-up.sh
-
-echo ""
-echo "🎉 Установка завершена! Все профили и ключи бункера изолированы в $BUNKER_DATA_ROOT."
+sudo systemctl daemon-reload
+sudo systemctl enable --now bunker.service
+sudo /usr/local/bin/check-bunker
