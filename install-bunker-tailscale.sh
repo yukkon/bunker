@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# Isolated Network Namespace Bunker (Tailscale Exit Node) - v6
+# Isolated Network Namespace Bunker (Tailscale Exit Node) - v7
 # Features:
 # - Dedicated network namespace 'bunker' with isolated tailscaled daemon
 # - Full TCP & UDP routing through Raspberry Pi 5 Exit Node
@@ -11,6 +11,7 @@ set -euo pipefail
 #   (5433, 6380, 1026, 1081) without holding host sockets (0.0.0.0 conflict-free)
 # - Isolated profiles & XDG secret stores in ~/.bunker-profiles (no gnome-keyring)
 # - Passwordless sudo rule in /etc/sudoers.d/bunker-nopasswd
+# - Universal check-bunker (works both inside VS Code Bunker terminal & on host)
 # ==============================================================================
 
 REAL_USER="${SUDO_USER:-$USER}"
@@ -110,7 +111,6 @@ iptables -C FORWARD -i veth-host -o "$WAN_IF" -j ACCEPT 2>/dev/null || \
 iptables -C FORWARD -i "$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
   iptables -A FORWARD -i "$WAN_IF" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT
 
-# Проброс локальных портов Docker (10.200.1.1 -> 127.0.0.1) через ядро iptables DNAT (без занятия сокетов)
 for PORT in ${DOCKER_BRIDGE_PORTS:-5433 6380 1026 1081}; do
   iptables -t nat -C PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}" 2>/dev/null || \
     iptables -t nat -A PREROUTING -i veth-host -d 10.200.1.1 -p tcp --dport "$PORT" -j DNAT --to-destination "127.0.0.1:${PORT}"
@@ -213,7 +213,7 @@ EOF
 sudo chmod 440 /etc/sudoers.d/bunker-nopasswd
 sudo visudo -cf /etc/sudoers.d/bunker-nopasswd
 
-echo ">>> 7. Создание ярлыков приложений и check-bunker..."
+echo ">>> 7. Создание ярлыков приложений и универсального check-bunker..."
 cat <<EOF | sudo tee /usr/share/applications/code-bunker.desktop >/dev/null
 [Desktop Entry]
 Name=VS Code (Bunker)
@@ -238,26 +238,57 @@ EOF
 
 cat <<'EOF' | sudo tee /usr/local/bin/check-bunker >/dev/null
 #!/usr/bin/env bash
-echo "=== 🛡️ ПРОВЕРКА TAILSCALE БУНКЕРА ==="
-if ! ip netns list | grep -q "^bunker"; then
-  echo "❌ Пространство имён bunker не запущено"
-  exit 1
+echo "=== 🛡️ ПРОВЕРКА ИЗОЛИРОВАННОГО БУНКЕРА ==="
+
+CURRENT_NS=$(ip netns identify 2>/dev/null || true)
+
+if [[ "$CURRENT_NS" == "bunker" ]]; then
+  RUN_IN_NS=""
+  echo "✅ Запущено непосредственно внутри пространства имён bunker"
+else
+  if ! ip netns list | grep -q "^bunker"; then
+    echo "❌ Пространство имён bunker не запущено"
+    exit 1
+  fi
+  RUN_IN_NS="sudo ip netns exec bunker"
+  echo "✅ Пространство имён bunker активно (проверка с хоста)"
 fi
-echo "✅ Пространство имён bunker активно"
-IFACES=$(ip netns exec bunker ip -o link show | awk -F": " '{print $2}' | cut -d"@" -f1 | tr "\n" " ")
+
+IFACES=$($RUN_IN_NS ip -o link show | awk -F": " '{print $2}' | cut -d"@" -f1 | tr "\n" " ")
 echo "✅ Интерфейсы внутри: ${IFACES}"
-if ip netns exec bunker ip -6 addr show | grep -q "inet6"; then
+
+if $RUN_IN_NS ip -6 addr show | grep -q "inet6"; then
   echo "⚠️ IPv6 активен внутри бункера"
 else
   echo "✅ IPv6 полностью отключён"
 fi
-EXT_IP=$(ip netns exec bunker curl -s -m 6 https://api.ipify.org || true)
-echo "✅ Внешний IP бункера: ${EXT_IP:-не определён}"
-for PORT in 5433 6380 1026 1081; do
-  if ip netns exec bunker bash -c "echo >/dev/tcp/10.200.1.1/${PORT}" 2>/dev/null; then
-    echo "✅ Локальный мост порта ${PORT} (Docker) доступен"
+
+if $RUN_IN_NS grep -q "use-vc" /etc/resolv.conf 2>/dev/null; then
+  echo "✅ TCP-DNS (options use-vc) активен"
+else
+  echo "⚠️ В /etc/netns/bunker/resolv.conf отсутствует options use-vc"
+fi
+
+EXT_IP=$($RUN_IN_NS curl -s -m 6 https://api.ipify.org || true)
+if [[ -n "$EXT_IP" ]]; then
+  echo "✅ Внешний IP бункера: ${EXT_IP}"
+else
+  echo "❌ Не удалось получить внешний IP через curl"
+fi
+
+if [[ "$CURRENT_NS" == "bunker" ]]; then
+  if [[ -z "${GNOME_KEYRING_CONTROL:-}" ]] && [[ "${XDG_DATA_HOME:-}" == *".bunker-profiles"* ]]; then
+    echo "✅ Изоляция ключей и профилей (~/.bunker-profiles) активна"
   else
-    echo "ℹ️ Локальный мост порта ${PORT} (Docker) настроен (сервис на хосте сейчас не слушает)"
+    echo "⚠️ Окружение не изолировано от системного keyring (проверьте in-bunker)"
+  fi
+fi
+
+for PORT in 5433 6380 1026 1081; do
+  if $RUN_IN_NS bash -c "echo >/dev/tcp/10.200.1.1/${PORT}" 2>/dev/null; then
+    echo "✅ Локальный мост порта ${PORT} (Docker) доступен и слушает"
+  else
+    echo "ℹ️ Локальный мост порта ${PORT} (Docker) готов (контейнер на хосте не запущен)"
   fi
 done
 EOF
@@ -282,4 +313,4 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now bunker.service
-sudo /usr/local/bin/check-bunker
+/usr/local/bin/check-bunker
